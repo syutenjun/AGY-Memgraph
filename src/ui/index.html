@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MemGraph · 个人记忆图谱</title>
+  <style>
+/* __MEMGRAPH_CSS__ */
+  </style>
+</head>
+<body>
+  <div id="app" class="mg-root">
+    <!-- Interactive Dot-Grid Graph Canvas -->
+    <div id="graph-stage" class="mg-stage">
+      <div class="mg-ambient-glow" aria-hidden="true"></div>
+      <div id="dot-grid" class="mg-dot-grid"></div>
+      <svg id="graph-svg" class="mg-svg" aria-label="MemGraph 个人记忆知识图谱">
+        <defs>
+          <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="var(--mg-brand)" stop-opacity="0.34" />
+            <stop offset="55%" stop-color="var(--mg-brand-2)" stop-opacity="0.11" />
+            <stop offset="100%" stop-color="var(--mg-brand)" stop-opacity="0" />
+          </radialGradient>
+          <linearGradient id="prismGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#38bdf8" />
+            <stop offset="50%" stop-color="#818cf8" />
+            <stop offset="100%" stop-color="#c084fc" />
+          </linearGradient>
+          <linearGradient id="prismGradOff" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#64748b" />
+            <stop offset="100%" stop-color="#94a3b8" />
+          </linearGradient>
+          <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
+            <feGaussianBlur stdDeviation="4" result="blur" />
+            <feMerge>
+              <feMergeNode in="blur" />
+              <feMergeNode in="SourceGraphic" />
+            </feMerge>
+          </filter>
+          <marker id="arrowHead" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--mg-brand)" />
+          </marker>
+        </defs>
+        <g id="viewport">
+          <g id="layer-hub-links"></g>
+          <g id="layer-semantic-edges"></g>
+          <g id="layer-memory-nodes"></g>
+          <g id="layer-hubs"></g>
+          <g id="layer-core"></g>
+        </g>
+      </svg>
+
+      <!-- Subtle Empty Hint -->
+      <div id="empty-hint" class="mg-empty-hint hidden">
+        在下方输入框用一句话记录你的职业、偏好、项目或纠正，图谱将自动生长并连线
+      </div>
+
+      <!-- Hover Peek Tooltip -->
+      <div id="node-tooltip" class="mg-tooltip hidden" role="tooltip">
+        <div class="mg-tooltip-head">
+          <span id="tooltip-badge" class="mg-tooltip-badge"></span>
+          <span id="tooltip-scope" class="mg-tooltip-scope"></span>
+        </div>
+        <div id="tooltip-title" class="mg-tooltip-title"></div>
+        <div id="tooltip-body" class="mg-tooltip-body"></div>
+        <div class="mg-tooltip-foot">点击查看完整详情与图谱关系</div>
+      </div>
+    </div>
+
+    <!-- List View (toggled via top-left switcher) -->
+    <div id="list-stage" class="mg-list-stage hidden">
+      <div class="mg-list-inner">
+        <div class="mg-list-header">
+          <div class="mg-filter-tabs" id="list-tabs">
+            <button class="mg-tab active" data-cat="all">全部 <span class="mg-tab-count" id="tab-count-all">0</span></button>
+            <button class="mg-tab" data-cat="workflow">工作流 <span class="mg-tab-count" id="tab-count-workflow">0</span></button>
+            <button class="mg-tab" data-cat="user">用户 <span class="mg-tab-count" id="tab-count-user">0</span></button>
+            <button class="mg-tab" data-cat="project">项目 <span class="mg-tab-count" id="tab-count-project">0</span></button>
+            <button class="mg-tab" data-cat="correction">纠正 <span class="mg-tab-count" id="tab-count-correction">0</span></button>
+          </div>
+          <div class="mg-list-search-wrap">
+            <input id="list-search-input" class="mg-list-search" type="text" placeholder="按关键词、实体或项目筛选..." />
+          </div>
+        </div>
+        <div id="list-cards" class="mg-list-cards"></div>
+      </div>
+    </div>
+
+    <!-- Top-Left Floating Controls (matching screenshot) -->
+    <header class="mg-topbar">
+      <div class="mg-top-left">
+        <button id="btn-back" class="mg-icon-pill" title="重置视图 / 返回全局" aria-label="重置视图">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+        </button>
+
+        <div class="mg-brand-pill">
+          <span class="mg-brand-dot" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+              <polygon points="12,2.5 20,7.2 20,16.8 12,21.5 4,16.8 4,7.2" fill="var(--mg-brand-soft)" stroke="url(#prismGrad)" stroke-width="1.6" stroke-linejoin="round"/>
+              <circle cx="12" cy="12" r="3" fill="url(#prismGrad)"/>
+            </svg>
+          </span>
+          <span class="mg-brand-title">MemGraph</span>
+          <button id="btn-info" class="mg-inline-icon" title="关于 MemGraph Graph RAG 记忆系统">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+          </button>
+        </div>
+
+        <button id="btn-view-toggle" class="mg-icon-pill" title="切换图谱视图 / 列表视图" aria-label="切换视图">
+          <svg id="icon-view-graph" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="3" width="6" height="5" rx="1.5"/>
+            <rect x="3" y="16" width="6" height="5" rx="1.5"/>
+            <rect x="15" y="16" width="6" height="5" rx="1.5"/>
+            <path d="M12 8v4m0 0H6v4m6-4h6v4"/>
+          </svg>
+        </button>
+
+        <button id="btn-theme-toggle" class="mg-icon-pill" title="切换外观主题：暗夜 / 白日 / 跟随宿主" aria-label="切换主题">
+          <svg id="icon-theme-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <svg id="icon-theme-sun" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="5"/>
+            <line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/>
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
+            <line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/>
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
+          </svg>
+        </button>
+
+        <button id="btn-settings" class="mg-icon-pill" title="记忆引擎与模型配置" aria-label="设置">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+
+        <div id="search-status-badge" class="mg-search-badge hidden">
+          <span id="search-status-text"></span>
+          <button id="btn-clear-search" class="mg-clear-btn" title="清除高亮">×</button>
+        </div>
+      </div>
+
+      <!-- Top-Center Scope Switcher (All / Global Memory / Project Memory) -->
+      <div class="mg-top-center">
+        <div class="mg-scope-switcher" id="scope-switcher" role="tablist" aria-label="记忆作用域切换">
+          <button type="button" class="mg-scope-btn active" data-scope="all">
+            全部 <span class="mg-scope-num" id="scope-count-all">0</span>
+          </button>
+          <button type="button" class="mg-scope-btn" data-scope="global">
+            全局 Memory <span class="mg-scope-num" id="scope-count-global">0</span>
+          </button>
+          <button type="button" class="mg-scope-btn" data-scope="project">
+            项目 Memory <span class="mg-scope-num" id="scope-count-project">0</span>
+          </button>
+        </div>
+        <select id="project-filter-select" class="mg-project-select hidden" title="选择 Antigravity 项目">
+          <option value="">全部项目</option>
+        </select>
+      </div>
+
+      <!-- Top-Right Sync & Memory Status Toggle -->
+      <div class="mg-top-right">
+        <button id="btn-sync-now" class="mg-sync-pill" title="立即双向同步全局与项目 GEMINI.md / AGENTS.md / .agents/rules/">
+          <svg class="mg-sync-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/>
+            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>
+          </svg>
+          <span id="sync-label">已双向打通</span>
+        </button>
+        <button id="btn-toggle-enabled" class="mg-status-pill is-on" title="点击开启或暂停个人记忆与原生规则同步">
+          <svg class="mg-power-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
+            <line x1="12" y1="2" x2="12" y2="12"/>
+          </svg>
+          <span id="status-label">记忆已开启</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Info Popover -->
+    <div id="info-popover" class="mg-popover hidden">
+      <div class="mg-popover-title">个人记忆 · Graph RAG × 原生双向打通</div>
+      <p>支持 <b>全局 Memory</b> 与 <b>项目 Memory</b> 分层管理，并与 Antigravity 原生规则文件双向同步：</p>
+      <ul>
+        <li><b>全局 Memory</b>：双向同步至 <code>~/.gemini/config/rules/memgraph-global.md</code>，并反向导入全局 <code>GEMINI.md / AGENTS.md</code>。</li>
+        <li><b>项目 Memory</b>：自动发现 Antigravity 已注册项目，双向同步至 <code>&lt;项目&gt;/.agents/rules/memgraph-project.md</code> 并反向解析项目 <code>GEMINI.md / AGENTS.md</code>。</li>
+        <li><b>混合多跳检索</b>：本地中英文 BM25 + 1~2 跳实体关联扩展，支持随时接入 Ollama / OpenAI / Gemini。</li>
+      </ul>
+    </div>
+
+    <!-- Bottom-Left Zoom Controls -->
+    <div id="zoom-controls" class="mg-zoom-box">
+      <button id="btn-zoom-in" class="mg-zoom-btn" title="放大" aria-label="放大">+</button>
+      <button id="btn-zoom-out" class="mg-zoom-btn" title="缩小" aria-label="缩小">−</button>
+      <button id="btn-zoom-fit" class="mg-zoom-btn" title="适应画布" aria-label="适应画布">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>
+        </svg>
+      </button>
+    </div>
+
+    <!-- Bottom-Right Category Color & Edge Filter Bar -->
+    <div id="graph-filter-bar" class="mg-filter-bar" aria-label="节点颜色与连线过滤">
+      <div class="mg-color-filters" id="color-filter-group">
+        <button type="button" class="mg-color-chip is-on" data-cat="workflow" title="显示/隐藏 工作流（双击仅看此项）">
+          <span class="mg-dot" style="--dot-color:var(--mg-cat-workflow)"></span><span class="mg-chip-txt">工作流</span>
+        </button>
+        <button type="button" class="mg-color-chip is-on" data-cat="user" title="显示/隐藏 用户（双击仅看此项）">
+          <span class="mg-dot" style="--dot-color:var(--mg-cat-user)"></span><span class="mg-chip-txt">用户</span>
+        </button>
+        <button type="button" class="mg-color-chip is-on" data-cat="project" title="显示/隐藏 项目（双击仅看此项）">
+          <span class="mg-dot" style="--dot-color:var(--mg-cat-project)"></span><span class="mg-chip-txt">项目</span>
+        </button>
+        <button type="button" class="mg-color-chip is-on" data-cat="correction" title="显示/隐藏 纠正（双击仅看此项）">
+          <span class="mg-dot" style="--dot-color:var(--mg-cat-correction)"></span><span class="mg-chip-txt">纠正</span>
+        </button>
+      </div>
+      <span class="mg-filter-sep" aria-hidden="true"></span>
+      <button type="button" id="btn-edge-mode" class="mg-edge-mode-btn is-focus" title="切换语义连线显示：仅焦点 / 全部 / 隐藏">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="12" r="2.5"/><path d="M7.5 12h9" stroke-dasharray="3 2"/>
+        </svg>
+        <span id="edge-mode-label">连线: 仅焦点</span>
+      </button>
+      <button type="button" id="btn-reset-filters" class="mg-filter-reset hidden" title="重置所有过滤">重置</button>
+    </div>
+
+    <!-- Bottom-Center Floating Input Bar (exact screenshot layout) -->
+    <div class="mg-input-dock">
+      <div id="category-picker" class="mg-cat-picker hidden">
+        <button class="mg-cat-chip active" data-cat="auto">自动归类</button>
+        <button class="mg-cat-chip" data-cat="workflow">工作流</button>
+        <button class="mg-cat-chip" data-cat="user">用户</button>
+        <button class="mg-cat-chip" data-cat="project">项目</button>
+        <button class="mg-cat-chip" data-cat="correction">纠正</button>
+      </div>
+
+      <form id="quick-form" class="mg-input-bar" autocomplete="off">
+        <button type="button" id="btn-cat-menu" class="mg-input-btn" title="选择记忆分类（默认自动识别）">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+
+        <button type="button" id="btn-input-scope" class="mg-input-scope is-global" title="点击切换写入：全局 Memory / 项目 Memory">
+          全局
+        </button>
+
+        <span id="selected-cat-badge" class="mg-selected-cat hidden"></span>
+
+        <input
+          id="quick-input"
+          class="mg-input-field"
+          type="text"
+          placeholder="用一句话描述个人记忆，如「将我的职业设为前端顾问」"
+        />
+
+        <button type="button" id="btn-mode-search" class="mg-input-btn" title="切换为 Graph RAG 图谱检索高亮模式">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        </button>
+
+        <button type="submit" id="btn-submit" class="mg-submit-btn" title="写入记忆 / 执行检索">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+        </button>
+      </form>
+    </div>
+
+    <!-- Node Detail Slide-Over Drawer (Read View + Inline Edit Mode) -->
+    <aside id="detail-drawer" class="mg-drawer hidden" aria-label="记忆节点详情">
+      <div class="mg-drawer-header">
+        <div class="mg-drawer-title-wrap">
+          <span id="drawer-cat-dot" class="mg-cat-dot"></span>
+          <span id="drawer-heading" class="mg-drawer-heading">记忆详情</span>
+        </div>
+        <div class="mg-drawer-header-actions">
+          <button type="button" id="btn-toggle-edit" class="mg-mini-btn" title="切换阅读/编辑模式">编辑</button>
+          <button type="button" id="btn-close-drawer" class="mg-inline-icon" title="关闭 (Esc)">×</button>
+        </div>
+      </div>
+
+      <!-- Read Mode Body -->
+      <div id="drawer-read-body" class="mg-drawer-body">
+        <div class="mg-read-badges" id="read-badges"></div>
+        <h3 id="read-title" class="mg-read-title"></h3>
+        <div id="read-content" class="mg-read-content"></div>
+
+        <div id="read-entities-wrap" class="mg-read-section hidden">
+          <div class="mg-section-title">关联实体标签</div>
+          <div id="read-entities" class="mg-card-tags"></div>
+        </div>
+
+        <div class="mg-section-divider"></div>
+
+        <div class="mg-edges-section">
+          <div class="mg-section-title">图谱关系边</div>
+          <div id="drawer-edges-list-read" class="mg-edges-list"></div>
+          <div class="mg-add-edge-row">
+            <select id="edge-relation-select">
+              <option value="relates_to">关联</option>
+              <option value="uses">使用</option>
+              <option value="prefers">偏好</option>
+              <option value="belongs_to">属于</option>
+              <option value="depends_on">依赖</option>
+              <option value="overrides">覆盖纠正</option>
+              <option value="fixes">修正</option>
+            </select>
+            <select id="edge-target-select"></select>
+            <button type="button" id="btn-add-edge" class="mg-btn-secondary">连线</button>
+          </div>
+        </div>
+
+        <div id="drawer-sync-path" class="mg-sync-path-box"></div>
+        <div id="drawer-meta" class="mg-meta-line"></div>
+      </div>
+
+      <!-- Edit Mode Body -->
+      <div id="drawer-edit-body" class="mg-drawer-body hidden">
+        <label class="mg-field">
+          <span>标题</span>
+          <input id="edit-title" type="text" maxlength="60" />
+        </label>
+
+        <div class="mg-field-row">
+          <label class="mg-field">
+            <span>分类枢纽</span>
+            <select id="edit-category">
+              <option value="workflow">工作流</option>
+              <option value="user">用户</option>
+              <option value="project">项目</option>
+              <option value="correction">纠正</option>
+            </select>
+          </label>
+          <label class="mg-field">
+            <span>重要度 (1~5)</span>
+            <select id="edit-importance">
+              <option value="5">5 · 最高红线</option>
+              <option value="4">4 · 核心长期</option>
+              <option value="3">3 · 常规记忆</option>
+              <option value="2">2 · 参考信息</option>
+              <option value="1">1 · 轻量备注</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="mg-field">
+          <span>记忆内容</span>
+          <textarea id="edit-content" rows="6"></textarea>
+        </label>
+
+        <label class="mg-field">
+          <span>关键实体标签（逗号分隔，用于自动建边）</span>
+          <input id="edit-entities" type="text" placeholder="如：React, TypeScript, 前端顾问" />
+        </label>
+
+        <div class="mg-field-row">
+          <label class="mg-field">
+            <span>记忆作用域</span>
+            <select id="edit-scope">
+              <option value="global">全局 Memory</option>
+              <option value="project">项目 Memory</option>
+            </select>
+          </label>
+          <label class="mg-field">
+            <span>所属项目（项目 Memory）</span>
+            <select id="edit-project-select">
+              <option value="">（全局 / 不绑定）</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="mg-field">
+          <span>自定义工作区路径（项目 Memory 时生效）</span>
+          <input id="edit-workspace" type="text" placeholder="如：/path/to/your-project" />
+        </label>
+      </div>
+
+      <div class="mg-drawer-footer">
+        <div class="mg-drawer-actions-top">
+          <button type="button" id="btn-attach-context" class="mg-btn-ghost hidden">附带到下轮对话</button>
+          <button type="button" id="btn-send-chat" class="mg-btn-ghost hidden">发送给 Agent</button>
+        </div>
+        <div class="mg-drawer-actions-bottom">
+          <button type="button" id="btn-delete-node" class="mg-btn-danger">删除</button>
+          <button type="button" id="btn-cancel-edit" class="mg-btn-secondary hidden">取消</button>
+          <button type="button" id="btn-save-node" class="mg-btn-primary hidden">保存修改</button>
+          <button type="button" id="btn-open-edit" class="mg-btn-secondary">编辑内容</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Settings Modal -->
+    <div id="settings-modal" class="mg-modal-backdrop hidden">
+      <div class="mg-modal">
+        <div class="mg-drawer-header">
+          <span class="mg-drawer-heading">MemGraph 引擎与扩展设置</span>
+          <button id="btn-close-settings" class="mg-inline-icon">×</button>
+        </div>
+        <div class="mg-modal-body">
+          <div class="mg-setting-group">
+            <div class="mg-section-title">Antigravity 原生 Memory 双向打通</div>
+            <label class="mg-toggle-row">
+              <span>启用全局 & 项目原生规则文件双向同步</span>
+              <input id="cfg-sync-enabled" type="checkbox" />
+            </label>
+            <label class="mg-toggle-row">
+              <span>全局 Memory 同步至 ~/.gemini/config/rules/memgraph-global.md</span>
+              <input id="cfg-sync-global" type="checkbox" />
+            </label>
+            <label class="mg-toggle-row">
+              <span>项目 Memory 同步至 &lt;项目&gt;/.agents/rules/memgraph-project.md</span>
+              <input id="cfg-sync-project" type="checkbox" />
+            </label>
+            <label class="mg-toggle-row">
+              <span>反向扫描导入现有 GEMINI.md / AGENTS.md / .agents/rules/*.md</span>
+              <input id="cfg-sync-import" type="checkbox" />
+            </label>
+            <div id="cfg-sync-summary" class="mg-meta-line"></div>
+          </div>
+
+          <div class="mg-setting-group">
+            <div class="mg-section-title">本地 Graph RAG & Hook 自动注入</div>
+            <label class="mg-toggle-row">
+              <span>对话首轮自动注入相关记忆（PreInvocation Hook）</span>
+              <input id="cfg-auto-inject" type="checkbox" />
+            </label>
+            <label class="mg-toggle-row">
+              <span>每轮结束自动提炼高价值记忆（Stop Hook）</span>
+              <input id="cfg-auto-capture" type="checkbox" />
+            </label>
+            <div class="mg-io-row">
+              <button type="button" id="btn-bootstrap-history" class="mg-btn-secondary">从历史对话冷启动提取记忆</button>
+            </div>
+            <div class="mg-field-row">
+              <label class="mg-field">
+                <span>单次最大注入条数</span>
+                <input id="cfg-max-inject" type="number" min="1" max="15" />
+              </label>
+              <label class="mg-field">
+                <span>图谱多跳深度 (Hops)</span>
+                <input id="cfg-max-hops" type="number" min="0" max="3" />
+              </label>
+            </div>
+          </div>
+
+          <div class="mg-setting-group">
+            <div class="mg-section-title">可选：外部 Embedding 语义向量增强</div>
+            <label class="mg-toggle-row">
+              <span>启用语义向量混合检索（默认关闭，纯本地零 API）</span>
+              <input id="cfg-emb-enabled" type="checkbox" />
+            </label>
+            <div class="mg-field-row">
+              <label class="mg-field">
+                <span>Provider</span>
+                <select id="cfg-emb-provider">
+                  <option value="ollama">Ollama (本地)</option>
+                  <option value="openai">OpenAI 兼容</option>
+                  <option value="gemini">Google Gemini</option>
+                </select>
+              </label>
+              <label class="mg-field">
+                <span>模型名称</span>
+                <input id="cfg-emb-model" type="text" placeholder="nomic-embed-text" />
+              </label>
+            </div>
+            <label class="mg-field">
+              <span>Base URL</span>
+              <input id="cfg-emb-url" type="text" placeholder="http://localhost:11434" />
+            </label>
+            <label class="mg-field">
+              <span>API Key（Ollama 留空）</span>
+              <input id="cfg-emb-key" type="password" placeholder="可选" />
+            </label>
+          </div>
+
+          <div class="mg-setting-group">
+            <div class="mg-section-title">可选：外部 LLM 自动三元组抽取</div>
+            <label class="mg-toggle-row">
+              <span>快速录入时调用外部 LLM 抽取实体与关系边</span>
+              <input id="cfg-llm-enabled" type="checkbox" />
+            </label>
+            <div class="mg-field-row">
+              <label class="mg-field">
+                <span>Provider</span>
+                <select id="cfg-llm-provider">
+                  <option value="ollama">Ollama (本地)</option>
+                  <option value="openai">OpenAI 兼容</option>
+                  <option value="gemini">Google Gemini</option>
+                </select>
+              </label>
+              <label class="mg-field">
+                <span>模型名称</span>
+                <input id="cfg-llm-model" type="text" placeholder="qwen2.5:7b" />
+              </label>
+            </div>
+            <label class="mg-field">
+              <span>Base URL</span>
+              <input id="cfg-llm-url" type="text" placeholder="http://localhost:11434" />
+            </label>
+            <label class="mg-field">
+              <span>API Key（Ollama 留空）</span>
+              <input id="cfg-llm-key" type="password" placeholder="可选" />
+            </label>
+          </div>
+
+          <div class="mg-setting-group">
+            <div class="mg-section-title">数据备份与迁移</div>
+            <div class="mg-io-row">
+              <button type="button" id="btn-export-json" class="mg-btn-secondary">导出 JSON 到剪贴板</button>
+              <button type="button" id="btn-import-toggle" class="mg-btn-secondary">导入 JSON</button>
+            </div>
+            <div id="import-box" class="mg-import-box hidden">
+              <textarea id="import-textarea" rows="4" placeholder="粘贴导出的 JSON 内容..."></textarea>
+              <button type="button" id="btn-import-confirm" class="mg-btn-primary">确认合并导入</button>
+            </div>
+            <div id="cfg-data-dir" class="mg-meta-line"></div>
+          </div>
+        </div>
+        <div class="mg-drawer-footer">
+          <div class="mg-drawer-actions-bottom">
+            <button type="button" id="btn-cancel-settings" class="mg-btn-secondary">取消</button>
+            <button type="button" id="btn-save-settings" class="mg-btn-primary">保存配置</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Floating Toast -->
+    <div id="toast" class="mg-toast hidden"></div>
+  </div>
+
+  <script>
+/* __MEMGRAPH_JS__ */
+  </script>
+</body>
+</html>

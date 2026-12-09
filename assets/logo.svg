@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="mgBg" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#131926"/>
+      <stop offset="100%" stop-color="#0b0f18"/>
+    </linearGradient>
+    <linearGradient id="mgPrism" x1="42" y1="40" x2="86" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <radialGradient id="mgCoreHalo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.45"/>
+      <stop offset="70%" stop-color="#38bdf8" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#0b0f18" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <!-- Safe ~10% outer margin squircle badge -->
+  <rect x="12" y="12" width="104" height="104" rx="26" fill="url(#mgBg)" stroke="#334155" stroke-width="2"/>
+  <circle cx="64" cy="64" r="38" fill="url(#mgCoreHalo)"/>
+  <!-- Concentric orbital rings -->
+  <circle cx="64" cy="64" r="34" stroke="#64748b" stroke-opacity="0.32" stroke-width="1.25" stroke-dasharray="3 4"/>
+  <circle cx="64" cy="64" r="24" stroke="#818cf8" stroke-opacity="0.42" stroke-width="1.2"/>
+  <!-- 4 Cardinal synapse bridges -->
+  <line x1="64" y1="30" x2="64" y2="43" stroke="#38bdf8" stroke-width="1.8" stroke-linecap="round"/>
+  <line x1="30" y1="64" x2="43" y2="64" stroke="#2dd4bf" stroke-width="1.8" stroke-linecap="round"/>
+  <line x1="85" y1="64" x2="98" y2="64" stroke="#a78bfa" stroke-width="1.8" stroke-linecap="round"/>
+  <line x1="64" y1="85" x2="64" y2="98" stroke="#fb7185" stroke-width="1.8" stroke-linecap="round"/>
+  <!-- 4 Orbital category nodes -->
+  <circle cx="64" cy="27" r="4.5" fill="#38bdf8"/>
+  <circle cx="27" cy="64" r="4.5" fill="#2dd4bf"/>
+  <circle cx="101" cy="64" r="4.5" fill="#a78bfa"/>
+  <circle cx="64" cy="101" r="4.5" fill="#fb7185"/>
+  <!-- Center faceted Neural Prism (hexagonal memory crystal) -->
+  <polygon points="64,41 83,52.5 83,75.5 64,87 45,75.5 45,52.5" fill="#111827" stroke="url(#mgPrism)" stroke-width="2.2" stroke-linejoin="round"/>
+  <!-- Internal neural facet lines -->
+  <path d="M64 41 L64 64 M83 52.5 L64 64 M45 52.5 L64 64 M64 64 L64 87" stroke="url(#mgPrism)" stroke-opacity="0.55" stroke-width="1.35"/>
+  <!-- Luminous central nucleus -->
+  <circle cx="64" cy="64" r="5.5" fill="url(#mgPrism)"/>
+  <circle cx="64" cy="64" r="2.2" fill="#f8fafc"/>
+</svg>
