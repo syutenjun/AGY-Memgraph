@@ -4,6 +4,10 @@
   <img src="assets/logo.svg" alt="MemGraph Logo" width="88" height="88" />
 </p>
 
+<p align="center">
+  <b>中文</b> · <a href="README_EN.md">English</a>
+</p>
+
 **MemGraph** 是一款专为 **Google Antigravity** 打造的开源 **Graph RAG** 记忆系统插件。它拒绝制造与原生规则割裂的“黑盒平行记忆库”，而是将 **交互式双主题知识图谱 UI（MCP App）**、**本地零依赖多跳图检索引擎**、**对话生命周期 Hooks** 与 Antigravity 原生 **全局 Memory / 项目 Memory 规则文件** 彻底双向打通。
 
 ---
@@ -49,16 +53,16 @@ flowchart LR
 ### Windows (PowerShell)
 
 ```powershell
-git clone https://github.com/<your-org>/antigravity-memgraph.git
-cd antigravity-memgraph
+git clone https://github.com/syutenjun/AGY-Memgraph.git
+cd AGY-Memgraph
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 ### macOS / Linux
 
 ```bash
-git clone https://github.com/<your-org>/antigravity-memgraph.git
-cd antigravity-memgraph
+git clone https://github.com/syutenjun/AGY-Memgraph.git
+cd AGY-Memgraph
 chmod +x install.sh uninstall.sh
 ./install.sh
 ```

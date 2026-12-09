@@ -2,6 +2,11 @@
   "name": "antigravity-memgraph",
   "version": "1.0.0",
   "description": "Open-source Graph RAG personal & project memory system plugin for Google Antigravity with interactive dual-theme knowledge graph UI and bidirectional native rules sync.",
+  "homepage": "https://github.com/syutenjun/AGY-Memgraph",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/syutenjun/AGY-Memgraph.git"
+  },
   "license": "MIT",
   "type": "module",
   "keywords": [
