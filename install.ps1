@@ -29,6 +29,7 @@ $NodeExe = Find-NodeExe
 $DistRequired = @(
   (Join-Path $RepoRoot "dist\mcp-server.mjs"),
   (Join-Path $RepoRoot "dist\hook.mjs"),
+  (Join-Path $RepoRoot "dist\distill-worker.mjs"),
   (Join-Path $RepoRoot "dist\app.html")
 )
 $MissingDist = $DistRequired | Where-Object { -not (Test-Path $_) }
@@ -60,7 +61,9 @@ $FilesToCopy = @(
   "LICENSE",
   "dist\mcp-server.mjs",
   "dist\hook.mjs",
+  "dist\distill-worker.mjs",
   "dist\app.html",
+  "scripts\run-hook.cmd",
   "rules\AGENTS.md",
   "skills\memory-consolidate\SKILL.md",
   "assets\logo.svg"
@@ -78,6 +81,17 @@ foreach ($Rel in $FilesToCopy) {
   New-Item -ItemType Directory -Force -Path $DstParent | Out-Null
   Copy-Item -Path $Src -Destination $Dst -Force
 }
+
+# Windows reliability: persist resolved node.exe path and wire hooks.json through scripts\run-hook.cmd
+# so hooks still fire reliably even when global Node.js is not on Windows system PATH.
+if ($NodeExe) {
+  $NodePathFile = Join-Path $TargetDir "scripts\node-path.txt"
+  [System.IO.File]::WriteAllText($NodePathFile, $NodeExe, (New-Object System.Text.UTF8Encoding($false)))
+}
+$InstalledHooksPath = Join-Path $TargetDir "hooks.json"
+$HooksRaw = Get-Content -Path $InstalledHooksPath -Raw -Encoding UTF8
+$HooksPatched = $HooksRaw -replace 'node dist/hook\.mjs', 'scripts\\run-hook.cmd'
+[System.IO.File]::WriteAllText($InstalledHooksPath, $HooksPatched, (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host "[memgraph] Installed successfully to: $TargetDir" -ForegroundColor Green
 

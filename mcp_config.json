@@ -5,7 +5,15 @@
       "args": [
         "${PLUGIN_ROOT}/dist/mcp-server.mjs",
         "--data-dir=${PLUGIN_DATA}"
-      ]
+      ],
+      "tools": {
+        "memory_search": {
+          "eager": true
+        },
+        "memory_upsert": {
+          "eager": true
+        }
+      }
     }
   }
 }

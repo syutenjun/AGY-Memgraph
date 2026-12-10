@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   CATEGORIES,
   CATEGORY_IDS,
+  NODE_STATUSES,
   createDefaultConfig,
   createEmptyGraph,
   normalizeCategory,
@@ -13,6 +14,7 @@ import {
   workspaceSlug,
 } from './schema.mjs';
 import { jaccardSimilarity } from './tokenizer.mjs';
+import { detectConflicts, normalizeFingerprint } from './conflict-detector.mjs';
 
 function shortId(prefix) {
   return `${prefix}_${crypto.randomBytes(5).toString('hex')}`;
@@ -51,6 +53,7 @@ export class GraphStore {
     return {
       ...defaults,
       ...saved,
+      inbox: { ...defaults.inbox, ...(saved.inbox || {}) },
       nativeSync: { ...defaults.nativeSync, ...(saved.nativeSync || {}) },
       embedding: { ...defaults.embedding, ...(saved.embedding || {}) },
       llm: { ...defaults.llm, ...(saved.llm || {}) },
@@ -62,6 +65,7 @@ export class GraphStore {
     const next = {
       ...current,
       ...patch,
+      inbox: { ...current.inbox, ...(patch.inbox || {}) },
       nativeSync: { ...current.nativeSync, ...(patch.nativeSync || {}) },
       embedding: { ...current.embedding, ...(patch.embedding || {}) },
       llm: { ...current.llm, ...(patch.llm || {}) },
@@ -74,6 +78,9 @@ export class GraphStore {
     const graph = safeReadJson(this.graphPath, null);
     if (!graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
       return createEmptyGraph();
+    }
+    if (!Array.isArray(graph.dismissedHashes)) {
+      graph.dismissedHashes = [];
     }
     return graph;
   }
@@ -137,12 +144,14 @@ export class GraphStore {
     );
     const confidence = Math.min(1, Math.max(0.1, Number(input.confidence ?? 0.9)));
 
-    // 1. Check explicit id match or near-duplicate active node in same category
+    const targetStatus = NODE_STATUSES.includes(input.status) ? input.status : 'active';
+
+    // 1. Check explicit id match or near-duplicate node in same category
     let existing = input.id ? graph.nodes.find((n) => n.id === input.id) : null;
     if (!existing && !input.forceNew) {
       const candidateText = `${title} ${content}`;
       existing = graph.nodes.find((n) => {
-        if (n.status !== 'active' || n.category !== category) return false;
+        if (n.status !== targetStatus || n.category !== category) return false;
         if (n.title.trim().toLowerCase() === title.toLowerCase()) return true;
         return jaccardSimilarity(`${n.title} ${n.content}`, candidateText) >= 0.78;
       });
@@ -160,7 +169,12 @@ export class GraphStore {
       existing.workspace = scope === 'project' ? (workspace || existing.workspace || '') : '';
       existing.importance = Math.max(existing.importance || 3, importance);
       existing.confidence = confidence;
-      existing.status = input.status || 'active';
+      existing.status = targetStatus;
+      if (input.pendingMeta !== undefined) {
+        existing.pendingMeta = input.pendingMeta || undefined;
+      } else if (targetStatus === 'active') {
+        delete existing.pendingMeta;
+      }
       if (input.originFile) existing.originFile = input.originFile;
       if (input.originKey) existing.originKey = input.originKey;
       if (Array.isArray(input.embedding) && input.embedding.length > 0) {
@@ -183,7 +197,8 @@ export class GraphStore {
         source: input.source || 'agent',
         originFile: input.originFile || undefined,
         originKey: input.originKey || undefined,
-        status: 'active',
+        status: targetStatus,
+        pendingMeta: targetStatus === 'pending' ? input.pendingMeta || undefined : undefined,
         embedding: Array.isArray(input.embedding) ? input.embedding : undefined,
         accessCount: 0,
         createdAt: now,
@@ -194,6 +209,7 @@ export class GraphStore {
     }
 
     const createdEdges = [];
+    let conflicts = [];
 
     // 2. Handle explicit superseding (conflict resolution / correction)
     if (input.supersedesId && input.supersedesId !== node.id) {
@@ -213,8 +229,8 @@ export class GraphStore {
       }
     }
 
-    // 3. Explicit links requested by caller
-    if (Array.isArray(input.links)) {
+    // 3. Explicit links requested by caller (only for non-pending nodes)
+    if (node.status === 'active' && Array.isArray(input.links)) {
       for (const link of input.links) {
         let targetNode = null;
         if (link.targetId) {
@@ -239,8 +255,29 @@ export class GraphStore {
       }
     }
 
-    // 4. Automatic Graph RAG entity & workspace linking
-    const nodeEntitySet = new Set(node.entities.map((e) => e.toLowerCase()));
+    // 4. Automatic Graph RAG entity & workspace linking (active nodes only)
+    if (node.status === 'active') {
+      createdEdges.push(...this._autoLinkNodeInGraph(graph, node));
+      if (input.detectConflicts && !input.supersedesId) {
+        conflicts = detectConflicts(graph, node, { embedding: node.embedding });
+      }
+    }
+
+    this.saveGraph(graph);
+    this.appendEvent(`node_${action}`, {
+      id: node.id,
+      category: node.category,
+      status: node.status,
+      title: node.title,
+      edgesCreated: createdEdges.length,
+    });
+
+    return { action, node, createdEdges, conflicts };
+  }
+
+  _autoLinkNodeInGraph(graph, node) {
+    const createdEdges = [];
+    const nodeEntitySet = new Set((node.entities || []).map((e) => e.toLowerCase()));
     const nodeWsSlug = workspaceSlug(node.workspace);
 
     for (const other of graph.nodes) {
@@ -279,15 +316,299 @@ export class GraphStore {
       }
     }
 
+    return createdEdges;
+  }
+
+  isDismissed(text) {
+    const fp = normalizeFingerprint(text);
+    if (!fp) return false;
+    const graph = this.loadGraph();
+    return Array.isArray(graph.dismissedHashes) && graph.dismissedHashes.includes(fp);
+  }
+
+  _recordDismissedHash(graph, text) {
+    const fp = normalizeFingerprint(text);
+    if (!fp) return;
+    if (!Array.isArray(graph.dismissedHashes)) graph.dismissedHashes = [];
+    graph.dismissedHashes = graph.dismissedHashes.filter((h) => h !== fp);
+    graph.dismissedHashes.push(fp);
+    if (graph.dismissedHashes.length > 200) {
+      graph.dismissedHashes = graph.dismissedHashes.slice(-200);
+    }
+  }
+
+  checkConflicts(candidate, { embedding = null, maxResults = 3 } = {}) {
+    const graph = this.loadGraph();
+    return detectConflicts(graph, candidate, { embedding, maxResults });
+  }
+
+  enqueuePendingNode(input, { maxPending = 30 } = {}) {
+    const graph = this.loadGraph();
+    const now = new Date().toISOString();
+    const category = normalizeCategory(input.category);
+    const title = String(input.title || '').trim() || String(input.content || '').trim().slice(0, 22);
+    const content = String(input.content || input.title || '').trim();
+    if (!content) {
+      throw new Error('Memory content cannot be empty.');
+    }
+
+    const fp = normalizeFingerprint(content);
+    if (fp && graph.dismissedHashes.includes(fp)) {
+      return { action: 'skipped_dismissed', node: null, conflicts: [] };
+    }
+
+    const candidateText = `${title} ${content}`;
+    const exactDup = graph.nodes.find((n) => {
+      if (n.status !== 'active' && n.status !== 'pending') return false;
+      if (n.title.trim().toLowerCase() === title.toLowerCase() && n.category === category) return true;
+      return jaccardSimilarity(`${n.title} ${n.content}`, candidateText) >= 0.78;
+    });
+    if (exactDup) {
+      return { action: 'skipped_duplicate', node: exactDup, conflicts: [] };
+    }
+
+    const entities = Array.from(
+      new Set(
+        (Array.isArray(input.entities) ? input.entities : [])
+          .map((e) => String(e).trim())
+          .filter((e) => e.length >= 1 && e.length <= 48)
+      )
+    );
+    const rawWorkspace = normalizeWorkspace(input.workspace || '');
+    const scope = normalizeScope(input.scope, rawWorkspace);
+    const workspace = scope === 'project' ? rawWorkspace : '';
+    const importance = Math.min(
+      5,
+      Math.max(1, Number(input.importance ?? CATEGORIES[category].defaultImportance))
+    );
+    const confidence = Math.min(1, Math.max(0.1, Number(input.confidence ?? 0.85)));
+
+    const candidateObj = {
+      category,
+      scope,
+      title,
+      content,
+      entities,
+      workspace,
+      embedding: Array.isArray(input.embedding) ? input.embedding : undefined,
+    };
+    const conflicts = detectConflicts(graph, candidateObj, { embedding: candidateObj.embedding });
+
+    const node = {
+      id: shortId('mem'),
+      category,
+      scope,
+      title,
+      content,
+      entities,
+      workspace,
+      importance,
+      confidence,
+      source: input.source || 'auto_hook',
+      status: 'pending',
+      pendingMeta: {
+        capturedAt: now,
+        source: input.source || 'auto_hook',
+        rawSnippet: String(input.rawSnippet || content).slice(0, 240),
+        conflicts,
+      },
+      embedding: candidateObj.embedding,
+      accessCount: 0,
+      createdAt: now,
+      updatedAt: now,
+      lastAccessedAt: now,
+    };
+
+    graph.nodes.push(node);
+
+    // Enforce maxPending FIFO cap on oldest pending items
+    const pendingList = graph.nodes
+      .filter((n) => n.status === 'pending')
+      .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+    if (pendingList.length > maxPending) {
+      const dropIds = new Set(pendingList.slice(0, pendingList.length - maxPending).map((n) => n.id));
+      graph.nodes = graph.nodes.filter((n) => !dropIds.has(n.id));
+    }
+
     this.saveGraph(graph);
-    this.appendEvent(`node_${action}`, {
+    this.appendEvent('node_pending', {
       id: node.id,
       category: node.category,
       title: node.title,
-      edgesCreated: createdEdges.length,
+      source: node.source,
+      conflictCount: conflicts.length,
     });
 
-    return { action, node, createdEdges };
+    return { action: 'pending', node, conflicts };
+  }
+
+  reviewPendingNode(id, { action = 'approve', targetId = '', patch = {}, embedding = null } = {}) {
+    const graph = this.loadGraph();
+    const idx = graph.nodes.findIndex((n) => n.id === id);
+    if (idx === -1) throw new Error(`Pending memory node not found: ${id}`);
+
+    const node = graph.nodes[idx];
+    const now = new Date().toISOString();
+
+    const applyPatchToNode = (target, p) => {
+      if (!p || typeof p !== 'object') return;
+      if (p.title !== undefined && String(p.title).trim()) target.title = String(p.title).trim();
+      if (p.content !== undefined && String(p.content).trim()) target.content = String(p.content).trim();
+      if (p.category !== undefined) target.category = normalizeCategory(p.category);
+      if (p.entities !== undefined) {
+        target.entities = Array.from(
+          new Set(
+            (Array.isArray(p.entities) ? p.entities : String(p.entities).split(/[,，、\s]+/))
+              .map((e) => e.trim())
+              .filter(Boolean)
+          )
+        );
+      }
+      if (p.workspace !== undefined) target.workspace = normalizeWorkspace(p.workspace);
+      if (p.scope !== undefined) {
+        target.scope = normalizeScope(p.scope, target.workspace);
+        if (target.scope === 'global') target.workspace = '';
+      } else if (p.workspace !== undefined) {
+        target.scope = target.workspace ? 'project' : 'global';
+      }
+      if (p.importance !== undefined) {
+        target.importance = Math.min(5, Math.max(1, Number(p.importance)));
+      }
+    };
+
+    if (action === 'dismiss') {
+      graph.nodes.splice(idx, 1);
+      graph.edges = graph.edges.filter((e) => e.source !== id && e.target !== id);
+      this._recordDismissedHash(graph, node.content || node.title);
+      this.saveGraph(graph);
+      this.appendEvent('pending_dismissed', { id, title: node.title });
+      return { action: 'dismissed', node };
+    }
+
+    if (action === 'merge') {
+      const target = graph.nodes.find((n) => n.id === targetId && n.status === 'active');
+      if (!target) throw new Error(`Target active memory node not found: ${targetId}`);
+
+      const nextContent =
+        patch?.content && String(patch.content).trim()
+          ? String(patch.content).trim()
+          : target.content.includes(node.content)
+          ? target.content
+          : `${target.content.replace(/[。；;.\s]+$/, '')}；${node.content}`;
+
+      target.content = nextContent;
+      if (patch?.title && String(patch.title).trim()) {
+        target.title = String(patch.title).trim();
+      }
+      target.entities = Array.from(new Set([...(target.entities || []), ...(node.entities || [])]));
+      target.importance = Math.max(target.importance || 3, node.importance || 3);
+      if (Array.isArray(embedding) && embedding.length > 0) target.embedding = embedding;
+      target.updatedAt = now;
+
+      graph.nodes.splice(idx, 1);
+      const createdEdges = this._autoLinkNodeInGraph(graph, target);
+      this.saveGraph(graph);
+      this.appendEvent('pending_merged', {
+        pendingId: id,
+        targetId: target.id,
+        title: target.title,
+      });
+      return { action: 'merged', node: target, removedPendingId: id, createdEdges };
+    }
+
+    if (action === 'override') {
+      const target = graph.nodes.find((n) => n.id === targetId && n.status === 'active');
+      if (!target) throw new Error(`Target active memory node not found: ${targetId}`);
+
+      applyPatchToNode(node, patch);
+      node.status = 'active';
+      delete node.pendingMeta;
+      if (Array.isArray(embedding) && embedding.length > 0) node.embedding = embedding;
+      node.updatedAt = now;
+
+      target.status = 'superseded';
+      target.updatedAt = now;
+
+      const createdEdges = [];
+      const overrideEdge = this._ensureEdgeInGraph(graph, {
+        source: node.id,
+        target: target.id,
+        relation: 'overrides',
+        label: '覆盖纠正',
+        weight: 0.95,
+        auto: false,
+      });
+      if (overrideEdge) createdEdges.push(overrideEdge);
+      createdEdges.push(...this._autoLinkNodeInGraph(graph, node));
+
+      this.saveGraph(graph);
+      this.appendEvent('pending_overridden', {
+        id: node.id,
+        supersedesId: target.id,
+        title: node.title,
+      });
+      return { action: 'overridden', node, supersededNode: target, createdEdges };
+    }
+
+    // Default: approve
+    applyPatchToNode(node, patch);
+    node.status = 'active';
+    delete node.pendingMeta;
+    if (Array.isArray(embedding) && embedding.length > 0) node.embedding = embedding;
+    node.updatedAt = now;
+
+    const createdEdges = this._autoLinkNodeInGraph(graph, node);
+    this.saveGraph(graph);
+    this.appendEvent('pending_approved', {
+      id: node.id,
+      title: node.title,
+      edgesCreated: createdEdges.length,
+    });
+    return { action: 'approved', node, createdEdges };
+  }
+
+  bulkReviewPending({ action = 'approve_safe' } = {}) {
+    const graph = this.loadGraph();
+    const pendingNodes = graph.nodes.filter((n) => n.status === 'pending');
+    if (pendingNodes.length === 0) {
+      return { action, processed: 0, remaining: 0, workspaces: [] };
+    }
+
+    const now = new Date().toISOString();
+    const workspaces = new Set();
+    let processed = 0;
+
+    if (action === 'dismiss_all') {
+      const dropIds = new Set(pendingNodes.map((n) => n.id));
+      for (const n of pendingNodes) {
+        this._recordDismissedHash(graph, n.content || n.title);
+      }
+      graph.nodes = graph.nodes.filter((n) => !dropIds.has(n.id));
+      processed = pendingNodes.length;
+      this.saveGraph(graph);
+      this.appendEvent('pending_bulk_dismissed', { count: processed });
+      return { action, processed, remaining: 0, workspaces: [] };
+    }
+
+    // approve_safe: approve only pending nodes without active conflicts
+    for (const node of pendingNodes) {
+      const freshConflicts = detectConflicts(graph, node, { embedding: node.embedding });
+      if (freshConflicts.length > 0) {
+        node.pendingMeta = { ...(node.pendingMeta || {}), conflicts: freshConflicts };
+        continue;
+      }
+      node.status = 'active';
+      delete node.pendingMeta;
+      node.updatedAt = now;
+      this._autoLinkNodeInGraph(graph, node);
+      if (node.workspace) workspaces.add(node.workspace);
+      processed++;
+    }
+
+    const remaining = graph.nodes.filter((n) => n.status === 'pending').length;
+    this.saveGraph(graph);
+    this.appendEvent('pending_bulk_approved', { processed, remaining });
+    return { action, processed, remaining, workspaces: Array.from(workspaces) };
   }
 
   updateNode(id, patch) {
@@ -317,8 +638,9 @@ export class GraphStore {
     if (patch.importance !== undefined) {
       node.importance = Math.min(5, Math.max(1, Number(patch.importance)));
     }
-    if (patch.status !== undefined && ['active', 'superseded', 'archived'].includes(patch.status)) {
+    if (patch.status !== undefined && NODE_STATUSES.includes(patch.status)) {
       node.status = patch.status;
+      if (patch.status === 'active') delete node.pendingMeta;
     }
     if (Array.isArray(patch.embedding)) {
       node.embedding = patch.embedding;
@@ -398,9 +720,32 @@ export class GraphStore {
   getState({ includeArchived = false } = {}) {
     const graph = this.loadGraph();
     const config = this.loadConfig();
-    const nodes = includeArchived
-      ? graph.nodes
-      : graph.nodes.filter((n) => n.status !== 'archived');
+    const nodes = graph.nodes.filter((n) => {
+      if (n.status === 'pending') return false;
+      if (!includeArchived && n.status === 'archived') return false;
+      return true;
+    });
+
+    const rawPending = graph.nodes
+      .filter((n) => n.status === 'pending')
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+
+    const pendingNodes = rawPending.map(({ embedding, ...rest }) => {
+      const freshConflicts = detectConflicts(graph, { ...rest, embedding }, { embedding });
+      return {
+        ...rest,
+        scope: rest.scope || (rest.workspace ? 'project' : 'global'),
+        hasEmbedding: Array.isArray(embedding) && embedding.length > 0,
+        pendingMeta: {
+          ...(rest.pendingMeta || {}),
+          conflicts: freshConflicts,
+        },
+      };
+    });
+
+    const conflictPendingCount = pendingNodes.filter(
+      (n) => (n.pendingMeta?.conflicts || []).length > 0
+    ).length;
 
     const activeIds = new Set(nodes.map((n) => n.id));
     const edges = graph.edges.filter((e) => activeIds.has(e.source) && activeIds.has(e.target));
@@ -443,6 +788,9 @@ export class GraphStore {
       projectCounts,
       totalActive: Object.values(counts).reduce((a, b) => a + b, 0),
       totalEdges: edges.length,
+      pendingCount: pendingNodes.length,
+      conflictPendingCount,
+      pendingNodes,
       workspaces: Array.from(workspaces),
       nodes: lightNodes,
       edges,

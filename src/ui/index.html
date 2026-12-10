@@ -159,8 +159,16 @@
         </select>
       </div>
 
-      <!-- Top-Right Sync & Memory Status Toggle -->
+      <!-- Top-Right Inbox, Sync & Memory Status Toggle -->
       <div class="mg-top-right">
+        <button id="btn-inbox" class="mg-inbox-pill" title="查看待审收件箱与冲突预警">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/>
+            <path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>
+          </svg>
+          <span>待审</span>
+          <span id="inbox-badge" class="mg-inbox-badge hidden">0</span>
+        </button>
         <button id="btn-sync-now" class="mg-sync-pill" title="立即双向同步全局与项目 GEMINI.md / AGENTS.md / .agents/rules/">
           <svg class="mg-sync-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/>
@@ -279,6 +287,7 @@
 
       <!-- Read Mode Body -->
       <div id="drawer-read-body" class="mg-drawer-body">
+        <div id="drawer-conflict-banner" class="mg-conflict-banner hidden"></div>
         <div class="mg-read-badges" id="read-badges"></div>
         <h3 id="read-title" class="mg-read-title"></h3>
         <div id="read-content" class="mg-read-content"></div>
@@ -387,6 +396,28 @@
       </div>
     </aside>
 
+    <!-- Pending Memory Inbox Slide-Over Drawer -->
+    <aside id="inbox-drawer" class="mg-drawer mg-inbox-drawer hidden" aria-label="待审记忆收件箱">
+      <div class="mg-drawer-header">
+        <div class="mg-drawer-title-wrap">
+          <span class="mg-cat-dot" style="background:var(--mg-brand)"></span>
+          <span class="mg-drawer-heading">待审收件箱</span>
+          <span id="inbox-drawer-count" class="mg-inbox-count-chip">0</span>
+        </div>
+        <div class="mg-drawer-header-actions">
+          <button type="button" id="btn-distill-now" class="mg-mini-btn" title="扫描最近会话并提炼候选记忆进入待审">立即蒸馏</button>
+          <button type="button" id="btn-close-inbox" class="mg-inline-icon" title="关闭 (Esc)">×</button>
+        </div>
+      </div>
+
+      <div id="inbox-toolbar" class="mg-inbox-toolbar hidden">
+        <button type="button" id="btn-inbox-approve-safe" class="mg-btn-primary mg-btn-sm">批准无冲突项</button>
+        <button type="button" id="btn-inbox-dismiss-all" class="mg-btn-secondary mg-btn-sm">清空待审</button>
+      </div>
+
+      <div id="inbox-list" class="mg-drawer-body mg-inbox-list"></div>
+    </aside>
+
     <!-- Settings Modal -->
     <div id="settings-modal" class="mg-modal-backdrop hidden">
       <div class="mg-modal">
@@ -426,8 +457,26 @@
               <span>每轮结束自动提炼高价值记忆（Stop Hook）</span>
               <input id="cfg-auto-capture" type="checkbox" />
             </label>
+            <label class="mg-toggle-row">
+              <span>对话结束后台异步蒸馏候选记忆（Stop Hook，不阻塞回复）</span>
+              <input id="cfg-async-distill" type="checkbox" />
+            </label>
+            <label class="mg-toggle-row">
+              <span>启用待审收件箱与冲突侦测（防止脏记忆写入规则文件）</span>
+              <input id="cfg-inbox-enabled" type="checkbox" />
+            </label>
+            <label class="mg-toggle-row">
+              <span>对话自动捕获先进入待审收件箱（推荐）</span>
+              <input id="cfg-inbox-auto-capture" type="checkbox" />
+            </label>
+            <label class="mg-toggle-row">
+              <span>历史对话冷启动提取先进入待审收件箱</span>
+              <input id="cfg-inbox-bootstrap" type="checkbox" />
+            </label>
+            <div id="cfg-hook-status" class="mg-sync-path-box"></div>
             <div class="mg-io-row">
               <button type="button" id="btn-bootstrap-history" class="mg-btn-secondary">从历史对话冷启动提取记忆</button>
+              <button type="button" id="btn-settings-distill" class="mg-btn-secondary">立即蒸馏最近会话</button>
             </div>
             <div class="mg-field-row">
               <label class="mg-field">
@@ -472,11 +521,15 @@
           </div>
 
           <div class="mg-setting-group">
-            <div class="mg-section-title">可选：外部 LLM 自动三元组抽取</div>
+            <div class="mg-section-title">可选：外部 / 本地 LLM 异步蒸馏与三元组抽取</div>
             <label class="mg-toggle-row">
-              <span>快速录入时调用外部 LLM 抽取实体与关系边</span>
+              <span>启用 LLM 自动蒸馏与快速录入抽取（支持本地 Qwen/Ollama/OpenAI/Gemini）</span>
               <input id="cfg-llm-enabled" type="checkbox" />
             </label>
+            <div class="mg-io-row">
+              <button type="button" id="btn-preset-local8080" class="mg-mini-btn">预设：本机 8080 (Qwen/OpenAI兼容)</button>
+              <button type="button" id="btn-preset-ollama" class="mg-mini-btn">预设：本机 Ollama (11434)</button>
+            </div>
             <div class="mg-field-row">
               <label class="mg-field">
                 <span>Provider</span>

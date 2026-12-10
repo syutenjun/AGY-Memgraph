@@ -27,8 +27,9 @@
   - Progressive enhancement: optionally configure **Ollama**, any **OpenAI-compatible local server** (e.g., Qwen / llama.cpp / vLLM), **OpenAI**, or **Google Gemini** right from the UI Settings modal for vector embeddings and LLM triple extraction.
 - **Full Lifecycle Automation**
   - `SessionStart` & `PreInvocation` (turn-start only, per-conversation debounced): millisecond local Graph RAG recall injected quietly into context.
-  - `Stop` Hook: high-precision automatic capture of explicit directives, roles, workflows, and corrections (strictly filtering casual chat, pasted docs, and secrets).
-  - Built-in `memory-consolidate` skill to audit duplicates, resolve conflicts, prune redundant edges, and link orphan nodes.
+  - `Stop` Hook: high-precision automatic capture of explicit directives, roles, workflows, and corrections (strictly filtering casual chat, pasted docs, and secrets), **routed by default to the Pending Memory Inbox** so unreviewed candidates never pollute your active graph or native `.md` rule files.
+  - **Zero-API Conflict Detection & Inbox Review**: Automatically flags tool/preference replacements (e.g., `npm -> pnpm`, `Jest -> Vitest`, dark/light switches), polarity contradictions, and near-duplicates, with one-click **Approve / Override (`overrides`) / Merge / Dismiss (with anti-recapture fingerprints)** plus bulk **Approve Safe**.
+  - Built-in `memory-consolidate` skill and `memory_review` tool to audit the pending inbox, resolve conflicts, prune redundant edges, and link orphan nodes.
 
 ---
 

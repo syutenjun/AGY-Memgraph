@@ -10,10 +10,12 @@ import {
 } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
 import { GraphStore } from './engine/graph-store.mjs';
+import { InboxStore } from './engine/inbox-store.mjs';
 import { retrieveSubgraph } from './engine/retriever.mjs';
 import { computeExternalEmbedding, extractMemorySmart } from './engine/external-ai.mjs';
 import { NativeMemorySync } from './engine/native-sync.mjs';
 import { bootstrapFromHistory } from './engine/auto-capture.mjs';
+import { distillRecentSessionsToInbox } from './engine/distiller.mjs';
 import { CATEGORIES, RELATION_TYPES, resolveDataDir } from './engine/schema.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -21,6 +23,7 @@ const APP_URI = 'ui://memgraph/app.html';
 
 const dataDir = resolveDataDir(process.argv);
 const store = new GraphStore(dataDir);
+const inboxStore = new InboxStore(dataDir);
 const nativeSync = new NativeMemorySync(store);
 
 function buildFullState({ extraWorkspaces = [], syncFromDisk = true, forceSync = false, includeArchived = false } = {}) {
@@ -30,9 +33,11 @@ function buildFullState({ extraWorkspaces = [], syncFromDisk = true, forceSync =
   }
   const state = store.getState({ includeArchived });
   const sync = nativeSync.getSyncSummary(extraWorkspaces);
+  const hookStatus = inboxStore.loadHookStatus();
   return {
     ...state,
     sync,
+    hookStatus,
     lastPull: pullSummary,
   };
 }
@@ -54,7 +59,7 @@ function loadAppHtml() {
 
 const server = new McpServer({
   name: 'memgraph',
-  version: '1.0.0',
+  version: '1.1.0',
 });
 
 // 1. Register MCP App UI HTML resource
@@ -121,13 +126,19 @@ registerAppTool(
   async (args = {}) => {
     const extraWorkspaces = args.workspace ? [args.workspace] : [];
     const state = buildFullState({ extraWorkspaces, syncFromDisk: true });
+    const inboxNote =
+      state.pendingCount > 0
+        ? `；待审收件箱 ${state.pendingCount} 条${
+            state.conflictPendingCount > 0 ? `（含 ${state.conflictPendingCount} 条疑似冲突）` : ''
+          }`
+        : '';
     const summary = `个人记忆图谱（${state.config.enabled ? '记忆已开启' : '记忆已暂停'}）：共 ${
       state.totalActive
     } 条活跃记忆（全局 ${state.scopeCounts.global} / 项目 ${state.scopeCounts.project}；工作流 ${
       state.counts.workflow
     } / 用户 ${state.counts.user} / 项目 ${state.counts.project} / 纠正 ${state.counts.correction}），${
       state.totalEdges
-    } 条关系边，已关联 ${state.sync.projects.length} 个 Antigravity 项目。`;
+    } 条关系边，已关联 ${state.sync.projects.length} 个 Antigravity 项目${inboxNote}。`;
     return {
       content: [{ type: 'text', text: summary }],
       structuredContent: {
@@ -247,6 +258,7 @@ server.registerTool(
       ...args,
       source: 'agent',
       embedding,
+      detectConflicts: Boolean(config.inbox?.detectConflictsOnWrite),
     });
     const syncRes = nativeSync.syncToDisk({
       extraWorkspaces: result.node.workspace ? [result.node.workspace] : [],
@@ -256,9 +268,15 @@ server.registerTool(
     const scopeLabel = result.node.scope === 'project' ? `项目Memory` : '全局Memory';
     const syncNote =
       syncRes.writtenFiles.length > 0 ? `，已同步到原生规则文件 ${syncRes.writtenFiles[0]}` : '';
+    const conflictNote =
+      result.conflicts?.length > 0
+        ? `\n⚠️ 冲突提示：检测到 ${result.conflicts.length} 条疑似冲突/重复旧记忆（最相关：「${
+            result.conflicts[0].targetTitle
+          }」[${result.conflicts[0].targetId}]，原因：${result.conflicts[0].reasons.join('、')}）。如确需覆盖旧规则，可调用 memory_upsert 传入 supersedesId 或用 memory_link 建立 overrides 边。`
+        : '';
     const msg = `已${result.action === 'created' ? '新增' : '更新'}[${scopeLabel}·${catLabel}]记忆「${
       result.node.title
-    }」(id: ${result.node.id})，新建关系边 ${result.createdEdges.length} 条${syncNote}。`;
+    }」(id: ${result.node.id})，新建关系边 ${result.createdEdges.length} 条${syncNote}。${conflictNote}`;
 
     return {
       content: [{ type: 'text', text: msg }],
@@ -366,6 +384,116 @@ server.registerTool(
 );
 
 server.registerTool(
+  'memory_review',
+  {
+    title: '审核待审记忆收件箱与冲突',
+    description:
+      '查看或处置自动捕获/历史冷启动进入待审收件箱（pending）的候选记忆，支持列出待审与冲突对比、单条批准/覆盖旧记忆(overrides)/合并到旧记忆/丢弃，以及一键批量通过无冲突项。',
+    inputSchema: {
+      action: z
+        .enum(['list', 'approve', 'override', 'merge', 'dismiss', 'approve_safe', 'dismiss_all'])
+        .default('list')
+        .describe('操作类型：list 查看收件箱，approve 批准，override 覆盖旧记忆，merge 合并到旧记忆，dismiss 丢弃，approve_safe 批量批准无冲突项，dismiss_all 清空待审'),
+      id: z.string().optional().describe('待审节点 ID（单条操作时必填）'),
+      targetId: z.string().optional().describe('目标活跃节点 ID（override / merge 时必填）'),
+      patch: z
+        .object({
+          title: z.string().optional(),
+          content: z.string().optional(),
+          category: z.enum(['workflow', 'user', 'project', 'correction']).optional(),
+          scope: z.enum(['global', 'project']).optional(),
+          workspace: z.string().optional(),
+          entities: z.array(z.string()).optional(),
+          importance: z.number().int().min(1).max(5).optional(),
+        })
+        .optional()
+        .describe('可选：在批准/覆盖/合并时顺手修正字段'),
+    },
+  },
+  async (args = {}) => {
+    const action = args.action || 'list';
+    if (action === 'list') {
+      const state = buildFullState({ syncFromDisk: false });
+      if (state.pendingCount === 0) {
+        return {
+          content: [{ type: 'text', text: '待审记忆收件箱当前为空。' }],
+          structuredContent: { pendingCount: 0, conflictPendingCount: 0, pendingNodes: [] },
+        };
+      }
+      const lines = [
+        `待审收件箱共 ${state.pendingCount} 条（其中 ${state.conflictPendingCount} 条存在疑似冲突/重复）：`,
+      ];
+      for (const n of state.pendingNodes) {
+        const cat = CATEGORIES[n.category]?.label || n.category;
+        const scopeTag = n.scope === 'project' ? `项目:${n.workspace}` : '全局';
+        const conflicts = n.pendingMeta?.conflicts || [];
+        const conflictHint =
+          conflicts.length > 0
+            ? ` ⚠️ ${conflicts[0].kindLabel} -> 「${conflicts[0].targetTitle}」(${conflicts[0].targetId}: ${conflicts[0].reasons.join('、')})`
+            : ' ✅ 无冲突';
+        lines.push(`- [${n.id}] (${scopeTag}·${cat}) ${n.title}: ${n.content}${conflictHint}`);
+      }
+      return {
+        content: [{ type: 'text', text: lines.join('\n') }],
+        structuredContent: {
+          pendingCount: state.pendingCount,
+          conflictPendingCount: state.conflictPendingCount,
+          pendingNodes: state.pendingNodes,
+        },
+      };
+    }
+
+    if (action === 'approve_safe' || action === 'dismiss_all') {
+      const res = store.bulkReviewPending({ action });
+      if (res.processed > 0 && action === 'approve_safe') {
+        nativeSync.syncToDisk({ extraWorkspaces: res.workspaces || [] });
+      }
+      const text =
+        action === 'approve_safe'
+          ? `已批量批准 ${res.processed} 条无冲突记忆并同步原生规则文件，剩余 ${res.remaining} 条待审（含冲突项）。`
+          : `已清空并丢弃 ${res.processed} 条待审记忆。`;
+      return {
+        content: [{ type: 'text', text }],
+        structuredContent: res,
+      };
+    }
+
+    if (!args.id) {
+      throw new Error(`id is required for action=${action}`);
+    }
+    const config = store.loadConfig();
+    const pendingNode = store.getNode(args.id);
+    let embedding = null;
+    if (config.embedding?.enabled && action !== 'dismiss' && pendingNode) {
+      const nextTitle = args.patch?.title || pendingNode.title;
+      const nextContent = args.patch?.content || pendingNode.content;
+      embedding = await computeExternalEmbedding(`${nextTitle}\n${nextContent}`, config.embedding);
+    }
+
+    const res = store.reviewPendingNode(args.id, {
+      action,
+      targetId: args.targetId || '',
+      patch: args.patch || {},
+      embedding,
+    });
+    if (action !== 'dismiss') {
+      const extraWs = [res.node?.workspace, res.supersededNode?.workspace].filter(Boolean);
+      nativeSync.syncToDisk({ extraWorkspaces: extraWs });
+    }
+    const labelMap = {
+      approved: `已批准「${res.node?.title}」入库并同步原生规则文件`,
+      overridden: `已批准「${res.node?.title}」并覆盖旧记忆「${res.supersededNode?.title}」(建立 overrides 边)`,
+      merged: `已合并待审项到「${res.node?.title}」并同步原生规则文件`,
+      dismissed: `已丢弃待审项「${res.node?.title}」（已记录指纹避免重复捕获）`,
+    };
+    return {
+      content: [{ type: 'text', text: labelMap[res.action] || '已处理' }],
+      structuredContent: res,
+    };
+  }
+);
+
+server.registerTool(
   'memory_bootstrap',
   {
     title: '从历史对话冷启动提取个人记忆',
@@ -381,7 +509,10 @@ server.registerTool(
       maxConversations: args.maxConversations ?? 80,
       maxNewNodes: args.maxNewNodes ?? 20,
     });
-    const text = `历史冷启动完成：扫描 ${res.scannedConversations} 个会话（${res.scannedMessages} 条用户输入），新提取 ${res.created.length} 条高价值记忆（跳过重复 ${res.skippedDuplicates} 条），已同步至全局/项目原生规则文件。`;
+    const destNote = res.routedToInbox
+      ? '已进入待审收件箱（可在图谱右上角「待审」或调用 memory_review 确认后生效）'
+      : '已同步至全局/项目原生规则文件';
+    const text = `历史冷启动完成：扫描 ${res.scannedConversations} 个会话（${res.scannedMessages} 条用户输入），新提取 ${res.created.length} 条高价值记忆（跳过重复 ${res.skippedDuplicates} 条），${destNote}。`;
     return {
       content: [{ type: 'text', text }],
       structuredContent: res,
@@ -408,6 +539,7 @@ server.registerTool(
       `模式：${mode}`,
       `作用域分布：全局 Memory ${state.scopeCounts.global} 条 · 项目 Memory ${state.scopeCounts.project} 条（已发现 ${state.sync.projects.length} 个 Antigravity 项目）`,
       `分类计数：工作流 ${state.counts.workflow} · 用户 ${state.counts.user} · 项目 ${state.counts.project} · 纠正 ${state.counts.correction} · 边 ${state.totalEdges}`,
+      `待审收件箱：${state.pendingCount} 条（其中疑似冲突 ${state.conflictPendingCount} 条）`,
       `全局同步文件：${state.sync.globalManagedPath}`,
     ].join('\n');
     return {
@@ -419,6 +551,8 @@ server.registerTool(
         scopeCounts: state.scopeCounts,
         totalActive: state.totalActive,
         totalEdges: state.totalEdges,
+        pendingCount: state.pendingCount,
+        conflictPendingCount: state.conflictPendingCount,
         sync: state.sync,
       },
     };
@@ -470,6 +604,28 @@ server.registerTool(
     return {
       content: [{ type: 'text', text: 'synced' }],
       structuredContent: { pull, push, state },
+    };
+  }
+);
+
+server.registerTool(
+  'app_distill_recent',
+  {
+    title: 'Distill Recent Conversations into Inbox',
+    description: 'Run background distiller over recent Antigravity conversations to populate pending Inbox candidates.',
+    inputSchema: {
+      maxConversations: z.number().int().min(1).max(30).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args = {}) => {
+    const summary = await distillRecentSessionsToInbox(store, inboxStore, nativeSync, {
+      maxConversations: args.maxConversations ?? 12,
+    });
+    const state = buildFullState({ syncFromDisk: false });
+    return {
+      content: [{ type: 'text', text: `已提炼 ${summary.added.length} 条待审记忆` }],
+      structuredContent: { summary, state },
     };
   }
 );
@@ -558,6 +714,7 @@ server.registerTool(
       links: parsed.relations,
       source: 'user_input',
       embedding,
+      detectConflicts: Boolean(config.inbox?.detectConflictsOnWrite),
     });
 
     const syncRes = nativeSync.syncToDisk({
@@ -569,7 +726,7 @@ server.registerTool(
     });
     return {
       content: [{ type: 'text', text: `已记录：${created.node.title}` }],
-      structuredContent: { created, syncRes, state },
+      structuredContent: { created, conflicts: created.conflicts || [], syncRes, state },
     };
   }
 );
@@ -714,18 +871,123 @@ server.registerTool(
 );
 
 server.registerTool(
+  'app_review_pending',
+  {
+    title: 'Review Pending Inbox Memories',
+    description: 'Approve, override, merge, dismiss, or bulk-process pending memory candidates from the UI.',
+    inputSchema: {
+      action: z.enum(['approve', 'override', 'merge', 'dismiss', 'approve_safe', 'dismiss_all']),
+      id: z.string().optional(),
+      targetId: z.string().optional(),
+      patch: z
+        .object({
+          title: z.string().optional(),
+          content: z.string().optional(),
+          category: z.enum(['workflow', 'user', 'project', 'correction']).optional(),
+          scope: z.enum(['global', 'project']).optional(),
+          workspace: z.string().optional(),
+          entities: z.array(z.string()).optional(),
+          importance: z.number().int().min(1).max(5).optional(),
+        })
+        .optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const action = args.action;
+    let result;
+    if (action === 'approve_safe' || action === 'dismiss_all') {
+      result = store.bulkReviewPending({ action });
+      if (action === 'approve_safe' && result.processed > 0) {
+        nativeSync.syncToDisk({ extraWorkspaces: result.workspaces || [] });
+      }
+    } else {
+      if (!args.id) throw new Error('id is required');
+      const config = store.loadConfig();
+      const pendingNode = store.getNode(args.id);
+      let embedding = null;
+      if (config.embedding?.enabled && action !== 'dismiss' && pendingNode) {
+        const nextTitle = args.patch?.title || pendingNode.title;
+        const nextContent = args.patch?.content || pendingNode.content;
+        embedding = await computeExternalEmbedding(`${nextTitle}\n${nextContent}`, config.embedding);
+      }
+      result = store.reviewPendingNode(args.id, {
+        action,
+        targetId: args.targetId || '',
+        patch: args.patch || {},
+        embedding,
+      });
+      if (action !== 'dismiss') {
+        const extraWs = [result.node?.workspace, result.supersededNode?.workspace].filter(Boolean);
+        nativeSync.syncToDisk({ extraWorkspaces: extraWs });
+      }
+    }
+    const state = buildFullState({ syncFromDisk: false });
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { result, state },
+    };
+  }
+);
+
+server.registerTool(
+  'app_override_existing',
+  {
+    title: 'Mark Active Node As Overriding Another',
+    description: 'Supersede an older active memory node with a newer active node and create an overrides edge.',
+    inputSchema: {
+      sourceId: z.string().min(1),
+      targetId: z.string().min(1),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const src = store.getNode(args.sourceId);
+    const tgt = store.getNode(args.targetId);
+    if (!src || !tgt) throw new Error('Source or target node not found');
+    store.updateNode(args.targetId, { status: 'superseded' });
+    store.createEdge({
+      source: args.sourceId,
+      target: args.targetId,
+      relation: 'overrides',
+      label: '覆盖纠正',
+      weight: 0.95,
+      auto: false,
+    });
+    const extraWs = [src.workspace, tgt.workspace].filter(Boolean);
+    nativeSync.syncToDisk({ extraWorkspaces: extraWs });
+    const state = buildFullState({ extraWorkspaces: extraWs, syncFromDisk: false });
+    return {
+      content: [{ type: 'text', text: `已用「${src.title}」覆盖「${tgt.title}」` }],
+      structuredContent: { state },
+    };
+  }
+);
+
+server.registerTool(
   'app_update_config',
   {
     title: 'Update MemGraph Settings',
-    description: 'Update retrieval tuning, native rule sync, and optional external embedding/LLM provider settings.',
+    description: 'Update retrieval tuning, inbox review settings, native rule sync, and optional external embedding/LLM provider settings.',
     inputSchema: {
       enabled: z.boolean().optional(),
       uiTheme: z.enum(['auto', 'dark', 'light']).optional(),
       autoInject: z.boolean().optional(),
       autoCapture: z.boolean().optional(),
+      asyncDistill: z.boolean().optional(),
+      captureMode: z.enum(['inbox', 'direct']).optional(),
       maxInjectNodes: z.number().int().min(1).max(15).optional(),
       maxHops: z.number().int().min(0).max(3).optional(),
       minScore: z.number().min(0.02).max(0.8).optional(),
+      inbox: z
+        .object({
+          enabled: z.boolean().optional(),
+          routeAutoCapture: z.boolean().optional(),
+          routeBootstrap: z.boolean().optional(),
+          detectConflictsOnWrite: z.boolean().optional(),
+          maxPending: z.number().int().min(5).max(100).optional(),
+        })
+        .optional(),
       nativeSync: z
         .object({
           enabled: z.boolean().optional(),

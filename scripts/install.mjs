@@ -15,7 +15,9 @@ const FILES_TO_COPY = [
   'LICENSE',
   'dist/mcp-server.mjs',
   'dist/hook.mjs',
+  'dist/distill-worker.mjs',
   'dist/app.html',
+  'scripts/run-hook.cmd',
   'rules/AGENTS.md',
   'skills/memory-consolidate/SKILL.md',
   'assets/logo.svg',
@@ -31,6 +33,13 @@ for (const rel of FILES_TO_COPY) {
   }
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   fs.copyFileSync(src, dst);
+}
+
+if (process.platform === 'win32') {
+  fs.writeFileSync(path.join(targetDir, 'scripts', 'node-path.txt'), process.execPath, 'utf8');
+  const hooksFile = path.join(targetDir, 'hooks.json');
+  const raw = fs.readFileSync(hooksFile, 'utf8');
+  fs.writeFileSync(hooksFile, raw.replace(/node dist\/hook\.mjs/g, 'scripts\\\\run-hook.cmd'), 'utf8');
 }
 
 console.log(`[memgraph] Installed plugin files to: ${targetDir}`);

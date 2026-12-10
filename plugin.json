@@ -1,7 +1,7 @@
 {
   "name": "memgraph",
   "displayName": "MemGraph · 个人记忆图谱",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "开源的 Antigravity Graph RAG 个人与项目记忆系统插件：原创神经棱镜交互式知识图谱（暗夜/白日双主题、侧边栏与全局全屏）、全局/项目原生规则双向实时同步、本地零依赖多跳检索、生命周期自动注入/捕获 Hook，以及可选的本地大模型/Ollama/OpenAI/Gemini 扩展。",
   "homepage": "https://github.com/syutenjun/AGY-Memgraph",
   "repository": {

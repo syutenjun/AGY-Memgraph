@@ -1,11 +1,16 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { GraphStore } from './engine/graph-store.mjs';
+import { InboxStore } from './engine/inbox-store.mjs';
 import { formatPromptBlock, retrieveSubgraph } from './engine/retriever.mjs';
 import { NativeMemorySync } from './engine/native-sync.mjs';
 import { captureFromTurn } from './engine/auto-capture.mjs';
 import { resolveDataDir } from './engine/schema.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 function readStdin() {
   return new Promise((resolve) => {
@@ -55,6 +60,31 @@ function writeOut(obj) {
   process.stdout.write(JSON.stringify(obj));
 }
 
+function spawnAsyncDistillWorker({ dataDir, transcriptPath, conversationId, workspace, userInput }) {
+  const workerPath = path.join(__dirname, 'distill-worker.mjs');
+  if (!fs.existsSync(workerPath)) return false;
+
+  const args = [
+    workerPath,
+    `--data-dir=${dataDir}`,
+    `--transcript=${transcriptPath || ''}`,
+    `--conversation-id=${conversationId || ''}`,
+    `--workspace=${workspace || ''}`,
+  ];
+
+  const child = spawn(process.execPath, args, {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: {
+      ...process.env,
+      MEMGRAPH_LAST_INPUT: String(userInput || '').slice(0, 1500),
+    },
+  });
+  child.unref();
+  return true;
+}
+
 async function main() {
   const raw = await readStdin();
   let payload = {};
@@ -68,25 +98,31 @@ async function main() {
   const eventName = process.argv[2] || payload.hookEventName || '';
   const dataDir = resolveDataDir(process.argv);
   const store = new GraphStore(dataDir);
+  const inboxStore = new InboxStore(dataDir);
   const config = store.loadConfig();
 
-  if (!config.enabled || !config.autoInject) {
+  if (!config.enabled) {
     writeOut({});
     return;
   }
 
+  const workspace =
+    (Array.isArray(payload.workspacePaths) && payload.workspacePaths[0]) || payload.cwd || '';
+  const convId = payload.conversationId || 'default';
+  const nowIso = new Date().toISOString();
+
   if (eventName === 'Stop') {
-    // Auto-capture high-signal durable memories at turn end (never blocks or loops)
-    if (
-      config.autoCapture !== false &&
-      (!payload.terminationReason || payload.terminationReason === 'NO_TOOL_CALL')
-    ) {
-      try {
-        const userInput = String(payload.lastUserInput || '').trim();
-        if (userInput.length >= 8) {
-          const workspace =
-            (Array.isArray(payload.workspacePaths) && payload.workspacePaths[0]) || payload.cwd || '';
-          const convId = payload.conversationId || 'default';
+    inboxStore.recordHookEvent({ lastStopAt: nowIso, lastEvent: 'Stop' });
+
+    if (!payload.terminationReason || payload.terminationReason === 'NO_TOOL_CALL') {
+      const userInput = String(payload.lastUserInput || '').trim();
+      const transcriptPath = String(payload.transcriptPath || '').trim();
+
+      // 1. Fast synchronous capture for explicit directives (routes to Pending Inbox by default, or active graph if inbox disabled)
+      const routeToInbox = config.inbox?.enabled !== false && config.inbox?.routeAutoCapture !== false;
+      let syncCapturedCount = 0;
+      if (config.autoCapture !== false && userInput.length >= 8) {
+        try {
           const statePath = getStateFilePath(payload);
           const hookState = loadHookState(statePath);
           const convRecord = hookState[convId] || { injected: {}, capturedHashes: [] };
@@ -94,23 +130,51 @@ async function main() {
           if (!Array.isArray(convRecord.capturedHashes)) convRecord.capturedHashes = [];
           if (!convRecord.capturedHashes.includes(key)) {
             const nativeSync = config.nativeSync?.enabled ? new NativeMemorySync(store) : null;
-            captureFromTurn(store, nativeSync, { userInput, workspace, source: 'auto_hook' });
+            const capRes = captureFromTurn(store, nativeSync, {
+              userInput,
+              workspace,
+              source: 'auto_hook',
+              routeToInbox,
+            });
+            syncCapturedCount = (capRes.captured?.length || 0) + (capRes.pending?.length || 0);
             convRecord.capturedHashes.push(key);
             if (convRecord.capturedHashes.length > 50) convRecord.capturedHashes.shift();
             hookState[convId] = convRecord;
             saveHookState(statePath, hookState);
           }
+        } catch {
+          // Fail open
         }
-      } catch {
-        // Fail open silently
+      }
+
+      // 2. Non-blocking background distillation for full transcript & implicit preferences into Pending Inbox
+      if (
+        config.asyncDistill !== false &&
+        config.inbox?.enabled !== false &&
+        (transcriptPath || (userInput.length >= 6 && syncCapturedCount === 0))
+      ) {
+        try {
+          spawnAsyncDistillWorker({
+            dataDir,
+            transcriptPath,
+            conversationId: convId,
+            workspace,
+            userInput,
+          });
+        } catch {
+          // Never block agent stop
+        }
       }
     }
+
     writeOut({});
     return;
   }
 
-  const workspace =
-    (Array.isArray(payload.workspacePaths) && payload.workspacePaths[0]) || payload.cwd || '';
+  if (!config.autoInject) {
+    writeOut({});
+    return;
+  }
 
   // Fast mtime-cached pull from native GEMINI.md / AGENTS.md / .agents/rules/*.md
   if (config.nativeSync?.enabled && (eventName === 'SessionStart' || Number(payload.invocationNum || 0) === 0)) {
@@ -124,16 +188,21 @@ async function main() {
 
   const graph = store.loadGraph();
   if (!graph.nodes || graph.nodes.length === 0) {
+    if (eventName === 'SessionStart') {
+      inboxStore.recordHookEvent({ lastSessionStartAt: nowIso, lastEvent: 'SessionStart' });
+    } else if (eventName === 'PreInvocation' && Number(payload.invocationNum || 0) === 0) {
+      inboxStore.recordHookEvent({ lastPreInvocationAt: nowIso, lastEvent: 'PreInvocation' });
+    }
     writeOut({});
     return;
   }
 
-  const convId = payload.conversationId || 'default';
   const statePath = getStateFilePath(payload);
   const hookState = loadHookState(statePath);
   const convRecord = hookState[convId] || { injected: {} };
 
   if (eventName === 'SessionStart') {
+    inboxStore.recordHookEvent({ lastSessionStartAt: nowIso, lastEvent: 'SessionStart' });
     const recalled = retrieveSubgraph(graph, {
       query: '',
       workspace,
@@ -152,6 +221,9 @@ async function main() {
     }
     hookState[convId] = convRecord;
     saveHookState(statePath, hookState);
+    inboxStore.recordHookEvent({
+      totalInjections: (inboxStore.loadHookStatus().totalInjections || 0) + recalled.nodes.length,
+    });
 
     writeOut({
       injectSteps: [
@@ -171,6 +243,8 @@ async function main() {
       writeOut({ injectSteps: [], terminationBehavior: '' });
       return;
     }
+
+    inboxStore.recordHookEvent({ lastPreInvocationAt: nowIso, lastEvent: 'PreInvocation' });
 
     const userInput = String(payload.lastUserInput || '').trim();
     if (!userInput || userInput.length < 2) {
@@ -206,6 +280,9 @@ async function main() {
     }
     hookState[convId] = convRecord;
     saveHookState(statePath, hookState);
+    inboxStore.recordHookEvent({
+      totalInjections: (inboxStore.loadHookStatus().totalInjections || 0) + freshNodes.length,
+    });
 
     writeOut({
       injectSteps: [

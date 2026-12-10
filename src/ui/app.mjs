@@ -32,9 +32,17 @@ const ui = {
     config: {
       enabled: true,
       autoInject: true,
+      autoCapture: true,
       maxInjectNodes: 6,
       maxHops: 2,
       minScore: 0.14,
+      inbox: {
+        enabled: true,
+        routeAutoCapture: true,
+        routeBootstrap: true,
+        detectConflictsOnWrite: true,
+        maxPending: 30,
+      },
       nativeSync: {
         enabled: true,
         syncGlobalRules: true,
@@ -56,10 +64,14 @@ const ui = {
     },
     totalActive: 0,
     totalEdges: 0,
+    pendingCount: 0,
+    conflictPendingCount: 0,
+    pendingNodes: [],
     dataDir: '',
     nodes: [],
     edges: [],
   },
+  activeConflicts: new Map(), // nodeId -> conflicts[] from recent manual writes
   viewMode: 'graph', // 'graph' | 'list'
   scopeFilter: 'all', // 'all' | 'global' | 'project'
   selectedProjectPath: '', // '' means all projects when scopeFilter === 'project'
@@ -111,6 +123,16 @@ const el = {
   scopeCountGlobal: document.getElementById('scope-count-global'),
   scopeCountProject: document.getElementById('scope-count-project'),
   projectFilterSelect: document.getElementById('project-filter-select'),
+  btnInbox: document.getElementById('btn-inbox'),
+  inboxBadge: document.getElementById('inbox-badge'),
+  inboxDrawer: document.getElementById('inbox-drawer'),
+  inboxDrawerCount: document.getElementById('inbox-drawer-count'),
+  btnDistillNow: document.getElementById('btn-distill-now'),
+  btnCloseInbox: document.getElementById('btn-close-inbox'),
+  inboxToolbar: document.getElementById('inbox-toolbar'),
+  btnInboxApproveSafe: document.getElementById('btn-inbox-approve-safe'),
+  btnInboxDismissAll: document.getElementById('btn-inbox-dismiss-all'),
+  inboxList: document.getElementById('inbox-list'),
   btnSyncNow: document.getElementById('btn-sync-now'),
   syncLabel: document.getElementById('sync-label'),
   btnToggleEnabled: document.getElementById('btn-toggle-enabled'),
@@ -141,6 +163,7 @@ const el = {
   btnToggleEdit: document.getElementById('btn-toggle-edit'),
   btnCloseDrawer: document.getElementById('btn-close-drawer'),
   drawerReadBody: document.getElementById('drawer-read-body'),
+  drawerConflictBanner: document.getElementById('drawer-conflict-banner'),
   drawerEditBody: document.getElementById('drawer-edit-body'),
   readBadges: document.getElementById('read-badges'),
   readTitle: document.getElementById('read-title'),
@@ -183,6 +206,14 @@ const el = {
   cfgSyncSummary: document.getElementById('cfg-sync-summary'),
   cfgAutoInject: document.getElementById('cfg-auto-inject'),
   cfgAutoCapture: document.getElementById('cfg-auto-capture'),
+  cfgAsyncDistill: document.getElementById('cfg-async-distill'),
+  cfgHookStatus: document.getElementById('cfg-hook-status'),
+  btnSettingsDistill: document.getElementById('btn-settings-distill'),
+  btnPresetLocal8080: document.getElementById('btn-preset-local8080'),
+  btnPresetOllama: document.getElementById('btn-preset-ollama'),
+  cfgInboxEnabled: document.getElementById('cfg-inbox-enabled'),
+  cfgInboxAutoCapture: document.getElementById('cfg-inbox-auto-capture'),
+  cfgInboxBootstrap: document.getElementById('cfg-inbox-bootstrap'),
   btnBootstrapHistory: document.getElementById('btn-bootstrap-history'),
   cfgMaxInject: document.getElementById('cfg-max-inject'),
   cfgMaxHops: document.getElementById('cfg-max-hops'),
@@ -206,7 +237,7 @@ const el = {
 };
 
 // MCP Apps SDK setup
-const app = new App({ name: 'MemGraph', version: '1.0.0' }, {});
+const app = new App({ name: 'MemGraph', version: '1.1.0' }, {});
 
 function resolveActiveTheme() {
   if (ui.themePref === 'light' || ui.themePref === 'dark') return ui.themePref;
@@ -1217,6 +1248,7 @@ function setDrawerMode(isEdit) {
 function openDrawer(nodeId, { edit = false } = {}) {
   const node = ui.state.nodes.find((n) => n.id === nodeId);
   if (!node) return;
+  closeInboxDrawer();
   ui.selectedNodeId = nodeId;
   hideNodeTooltip();
   const hub = HUB_BY_ID[node.category] || HUB_SPECS[1];
@@ -1224,6 +1256,8 @@ function openDrawer(nodeId, { edit = false } = {}) {
 
   el.drawerCatDot.style.background = hub.color;
   el.drawerHeading.textContent = `${nodeScope === 'project' ? '项目 Memory' : '全局 Memory'} · ${hub.label}`;
+
+  renderDrawerConflictBanner(nodeId);
 
   // Populate Read View
   const scopeBadge =
@@ -1351,6 +1385,216 @@ function closeDrawer() {
   el.drawer.classList.add('hidden');
 }
 
+function renderDrawerConflictBanner(nodeId) {
+  const conflicts = (ui.activeConflicts.get(nodeId) || []).filter((c) =>
+    ui.state.nodes.some((n) => n.id === c.targetId && n.status === 'active')
+  );
+  if (conflicts.length === 0) {
+    ui.activeConflicts.delete(nodeId);
+    el.drawerConflictBanner.classList.add('hidden');
+    el.drawerConflictBanner.innerHTML = '';
+    return;
+  }
+
+  const top = conflicts[0];
+  el.drawerConflictBanner.classList.remove('hidden');
+  el.drawerConflictBanner.innerHTML = `
+    <div class="mg-conflict-banner-title">⚠️ ${escapeHtml(top.kindLabel || '疑似冲突')}：与旧记忆「${escapeHtml(
+      top.targetTitle
+    )}」可能冲突</div>
+    <div>${escapeHtml((top.reasons || []).join(' · '))}</div>
+    <div class="mg-conflict-banner-actions">
+      <button type="button" class="mg-btn-primary mg-btn-sm" id="btn-banner-override">用本条覆盖旧记忆</button>
+      <button type="button" class="mg-btn-secondary mg-btn-sm" id="btn-banner-jump">查看旧记忆</button>
+      <button type="button" class="mg-btn-secondary mg-btn-sm" id="btn-banner-ignore">忽略</button>
+    </div>
+  `;
+
+  el.drawerConflictBanner.querySelector('#btn-banner-override')?.addEventListener('click', async () => {
+    const res = await callTool('app_override_existing', { sourceId: nodeId, targetId: top.targetId });
+    if (res?.state) {
+      ui.activeConflicts.delete(nodeId);
+      applyState(res.state);
+      openDrawer(nodeId);
+      showToast(`已用本条覆盖「${top.targetTitle}」并建立 overrides 边`);
+    }
+  });
+  el.drawerConflictBanner.querySelector('#btn-banner-jump')?.addEventListener('click', () => {
+    openDrawer(top.targetId);
+  });
+  el.drawerConflictBanner.querySelector('#btn-banner-ignore')?.addEventListener('click', () => {
+    ui.activeConflicts.delete(nodeId);
+    renderDrawerConflictBanner(nodeId);
+  });
+}
+
+// Pending Memory Inbox Drawer
+function syncInboxPill() {
+  const total = Number(ui.state.pendingCount || 0);
+  const conflicts = Number(ui.state.conflictPendingCount || 0);
+  el.inboxBadge.textContent = String(total);
+  el.inboxBadge.classList.toggle('hidden', total === 0);
+  el.btnInbox.classList.toggle('has-items', total > 0 && conflicts === 0);
+  el.btnInbox.classList.toggle('has-conflicts', conflicts > 0);
+  el.btnInbox.title =
+    total === 0
+      ? '待审收件箱（当前为空）'
+      : `待审收件箱：${total} 条待确认${conflicts > 0 ? `（含 ${conflicts} 条疑似冲突）` : ''}`;
+  el.inboxDrawerCount.textContent = String(total);
+
+  if (!el.inboxDrawer.classList.contains('hidden')) {
+    renderInboxDrawer();
+  }
+}
+
+function openInboxDrawer() {
+  closeDrawer();
+  hideNodeTooltip();
+  renderInboxDrawer();
+  el.inboxDrawer.classList.remove('hidden');
+}
+
+function closeInboxDrawer() {
+  el.inboxDrawer.classList.add('hidden');
+}
+
+function renderInboxDrawer() {
+  const items = ui.state.pendingNodes || [];
+  el.inboxDrawerCount.textContent = String(items.length);
+  el.inboxToolbar.classList.toggle('hidden', items.length === 0);
+
+  if (items.length === 0) {
+    el.inboxList.innerHTML = `
+      <div class="mg-inbox-empty">
+        <div style="font-weight:600;color:var(--mg-text);margin-bottom:4px">收件箱已清空</div>
+        <div>对话结束自动捕获（Stop Hook）或历史冷启动提取的新候选记忆会先暂存于此，经你确认后才会生效并写入原生规则文件。</div>
+      </div>`;
+    return;
+  }
+
+  const safeCount = items.filter((n) => (n.pendingMeta?.conflicts || []).length === 0).length;
+  el.btnInboxApproveSafe.disabled = safeCount === 0;
+  el.btnInboxApproveSafe.textContent = safeCount > 0 ? `批准无冲突项 (${safeCount})` : '暂无无冲突项';
+
+  el.inboxList.innerHTML = items
+    .map((n) => {
+      const conflicts = n.pendingMeta?.conflicts || [];
+      const topConflict = conflicts[0] || null;
+      const isDup = topConflict?.kind === 'near_duplicate';
+      const sourceLabel =
+        n.source === 'history_bootstrap'
+          ? '历史冷启动'
+          : n.source === 'async_llm'
+          ? 'LLM 异步蒸馏'
+          : n.source === 'async_heuristic'
+          ? '后台异步提炼'
+          : '对话自动捕获';
+      const scopeLabel =
+        n.scope === 'project' && n.workspace
+          ? `项目: ${getProjectLabel(n.workspace)}`
+          : '全局 Memory';
+
+      const conflictHtml = topConflict
+        ? `
+        <div class="mg-conflict-box ${isDup ? 'is-dup' : ''}">
+          <div class="mg-conflict-head">
+            <span>⚠️ ${escapeHtml(topConflict.kindLabel || '疑似冲突')}</span>
+            <span>匹配度 ${Math.round((topConflict.score || 0) * 100)}%</span>
+          </div>
+          <div class="mg-conflict-reasons">
+            ${(topConflict.reasons || [])
+              .map((r) => `<span class="mg-conflict-reason-tag">${escapeHtml(r)}</span>`)
+              .join('')}
+          </div>
+          <div class="mg-conflict-old">
+            <div class="mg-conflict-old-title" data-jump-old="${escapeHtml(topConflict.targetId)}" title="点击查看现有节点">
+              现有记忆：${escapeHtml(topConflict.targetTitle)}
+            </div>
+            <div>${escapeHtml(topConflict.targetContent || '')}</div>
+          </div>
+        </div>`
+        : '';
+
+      const actionButtons = topConflict
+        ? isDup
+          ? `
+            <button type="button" class="mg-btn-secondary mg-btn-sm" data-act="dismiss">丢弃</button>
+            <button type="button" class="mg-btn-secondary mg-btn-sm" data-act="approve">仍作为新记忆</button>
+            <button type="button" class="mg-btn-primary mg-btn-sm" data-act="merge" data-target="${escapeHtml(topConflict.targetId)}">合并到旧记忆</button>`
+          : `
+            <button type="button" class="mg-btn-secondary mg-btn-sm" data-act="dismiss">丢弃</button>
+            <button type="button" class="mg-btn-secondary mg-btn-sm" data-act="merge" data-target="${escapeHtml(topConflict.targetId)}">合并</button>
+            <button type="button" class="mg-btn-secondary mg-btn-sm" data-act="approve">保留为新</button>
+            <button type="button" class="mg-btn-primary mg-btn-sm" data-act="override" data-target="${escapeHtml(topConflict.targetId)}">覆盖旧记忆</button>`
+        : `
+            <button type="button" class="mg-btn-secondary mg-btn-sm" data-act="dismiss">丢弃</button>
+            <button type="button" class="mg-btn-primary mg-btn-sm" data-act="approve">批准入库</button>`;
+
+      return `
+        <div class="mg-inbox-card ${topConflict ? 'has-conflict' : ''}" data-pending-id="${escapeHtml(n.id)}">
+          <div class="mg-inbox-card-head">
+            <div class="mg-inbox-meta-row">
+              <span class="mg-tag">${sourceLabel}</span>
+              <span class="mg-tag">${escapeHtml(scopeLabel)}</span>
+            </div>
+            <select class="mg-inbox-select" data-field="category" title="调整记忆分类">
+              <option value="workflow" ${n.category === 'workflow' ? 'selected' : ''}>工作流</option>
+              <option value="user" ${n.category === 'user' ? 'selected' : ''}>用户</option>
+              <option value="project" ${n.category === 'project' ? 'selected' : ''}>项目</option>
+              <option value="correction" ${n.category === 'correction' ? 'selected' : ''}>纠正</option>
+            </select>
+          </div>
+          <input class="mg-inbox-title-input" data-field="title" type="text" maxlength="60" value="${escapeHtml(n.title || '')}" />
+          <textarea class="mg-inbox-content-input" data-field="content" rows="3">${escapeHtml(n.content || '')}</textarea>
+          ${conflictHtml}
+          <div class="mg-inbox-actions">${actionButtons}</div>
+        </div>`;
+    })
+    .join('');
+
+  el.inboxList.querySelectorAll('[data-jump-old]').forEach((nodeEl) => {
+    nodeEl.addEventListener('click', () => {
+      if (nodeEl.dataset.jumpOld) openDrawer(nodeEl.dataset.jumpOld);
+    });
+  });
+
+  el.inboxList.querySelectorAll('.mg-inbox-card').forEach((card) => {
+    const id = card.dataset.pendingId;
+    card.querySelectorAll('[data-act]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const action = btn.dataset.act;
+        const targetId = btn.dataset.target || '';
+        const patch = {
+          title: card.querySelector('[data-field="title"]')?.value?.trim(),
+          content: card.querySelector('[data-field="content"]')?.value?.trim(),
+          category: card.querySelector('[data-field="category"]')?.value,
+        };
+        btn.disabled = true;
+        try {
+          const res = await callTool('app_review_pending', {
+            action,
+            id,
+            targetId: targetId || undefined,
+            patch: action === 'dismiss' ? undefined : patch,
+          });
+          if (res?.state) {
+            applyState(res.state);
+            const toastMap = {
+              approve: '已批准入库并同步至原生规则文件',
+              override: '已覆盖旧记忆并建立 overrides 关系边',
+              merge: '已合并到旧记忆并同步至原生规则文件',
+              dismiss: '已丢弃并记录指纹，后续不再重复捕获',
+            };
+            showToast(toastMap[action] || '已处理');
+          }
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+  });
+}
+
 // Settings Modal
 function openSettings() {
   const c = ui.state.config;
@@ -1368,8 +1612,20 @@ function openSettings() {
 
   el.cfgAutoInject.checked = Boolean(c.autoInject);
   el.cfgAutoCapture.checked = c.autoCapture !== false;
+  el.cfgAsyncDistill.checked = c.asyncDistill !== false;
+  el.cfgInboxEnabled.checked = c.inbox?.enabled !== false;
+  el.cfgInboxAutoCapture.checked = c.inbox?.routeAutoCapture !== false;
+  el.cfgInboxBootstrap.checked = c.inbox?.routeBootstrap !== false;
   el.cfgMaxInject.value = String(c.maxInjectNodes ?? 6);
   el.cfgMaxHops.value = String(c.maxHops ?? 2);
+
+  const hs = ui.state.hookStatus || {};
+  const fmtTs = (ts) => (ts ? new Date(ts).toLocaleTimeString() : '尚未触发');
+  el.cfgHookStatus.textContent = `Hook 运行状态：注入 ${fmtTs(hs.lastPreInvocationAt)}（累计 ${
+    hs.totalInjections || 0
+  } 次） · 结束捕获 ${fmtTs(hs.lastStopAt)} · 异步蒸馏 ${fmtTs(hs.lastDistillAt)}（累计 ${
+    hs.totalDistilled || 0
+  } 条）`;
 
   el.cfgEmbEnabled.checked = Boolean(c.embedding?.enabled);
   el.cfgEmbProvider.value = c.embedding?.provider || 'ollama';
@@ -1407,6 +1663,7 @@ function applyState(nextState) {
   }
   applyResolvedTheme();
   syncStatusPill();
+  syncInboxPill();
   syncScopeControls();
   syncFilterControls();
   renderGraph();
@@ -1476,9 +1733,10 @@ window.addEventListener('pointerup', () => {
   const wasClick = !panState.moved;
   panState = null;
   el.stage.classList.remove('is-panning');
-  if (wasClick && (ui.selectedNodeId || ui.focusedCategory)) {
+  if (wasClick && (ui.selectedNodeId || ui.focusedCategory || !el.inboxDrawer.classList.contains('hidden'))) {
     ui.focusedCategory = null;
     closeDrawer();
+    closeInboxDrawer();
     renderGraph();
   }
 });
@@ -1535,6 +1793,49 @@ el.btnThemeToggle.addEventListener('click', async () => {
 el.btnSettings.addEventListener('click', openSettings);
 el.btnCloseSettings.addEventListener('click', closeSettings);
 el.btnCancelSettings.addEventListener('click', closeSettings);
+
+el.btnInbox.addEventListener('click', () => {
+  if (el.inboxDrawer.classList.contains('hidden')) {
+    openInboxDrawer();
+  } else {
+    closeInboxDrawer();
+  }
+});
+el.btnCloseInbox.addEventListener('click', closeInboxDrawer);
+
+el.btnInboxApproveSafe.addEventListener('click', async () => {
+  el.btnInboxApproveSafe.disabled = true;
+  try {
+    const res = await callTool('app_review_pending', { action: 'approve_safe' });
+    if (res?.state) {
+      applyState(res.state);
+      const r = res.result || {};
+      showToast(`已批准 ${r.processed || 0} 条无冲突记忆，剩余 ${r.remaining || 0} 条待审`);
+    }
+  } finally {
+    el.btnInboxApproveSafe.disabled = false;
+  }
+});
+
+el.btnInboxDismissAll.addEventListener('click', async () => {
+  const res = await callTool('app_review_pending', { action: 'dismiss_all' });
+  if (res?.state) {
+    applyState(res.state);
+    showToast(`已清空 ${res.result?.processed || 0} 条待审记忆`);
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (!el.settingsModal.classList.contains('hidden')) {
+    closeSettings();
+  } else if (!el.inboxDrawer.classList.contains('hidden')) {
+    closeInboxDrawer();
+  } else if (!el.drawer.classList.contains('hidden')) {
+    closeDrawer();
+    renderGraph();
+  }
+});
 
 // Scope Switcher (All / Global Memory / Project Memory)
 el.scopeSwitcher.querySelectorAll('.mg-scope-btn').forEach((btn) => {
@@ -1784,15 +2085,22 @@ el.quickForm.addEventListener('submit', async (e) => {
       applyState(res.state);
       const createdNode = res.created?.node;
       if (createdNode) {
+        const conflicts = res.conflicts || [];
         const scopeLabel = getNodeScope(createdNode) === 'project' ? '项目Memory' : '全局Memory';
         const catLabel = HUB_BY_ID[createdNode.category]?.label || '';
         const edgeCnt = res.created?.createdEdges?.length || 0;
         const syncedFile = res.syncRes?.writtenFiles?.length > 0 ? ' · 已写入原生规则文件' : '';
-        showToast(
-          `已写入[${scopeLabel}·${catLabel}]「${createdNode.title}」${
-            edgeCnt > 0 ? ` · 自动连线 ${edgeCnt} 条` : ''
-          }${syncedFile}`
-        );
+        if (conflicts.length > 0) {
+          ui.activeConflicts.set(createdNode.id, conflicts);
+          openDrawer(createdNode.id);
+          showToast(`已记录「${createdNode.title}」，⚠️ 检测到与「${conflicts[0].targetTitle}」疑似冲突`);
+        } else {
+          showToast(
+            `已写入[${scopeLabel}·${catLabel}]「${createdNode.title}」${
+              edgeCnt > 0 ? ` · 自动连线 ${edgeCnt} 条` : ''
+            }${syncedFile}`
+          );
+        }
         fitGraphToView();
       }
     }
@@ -1921,8 +2229,14 @@ el.btnSaveSettings.addEventListener('click', async () => {
   const res = await callTool('app_update_config', {
     autoInject: el.cfgAutoInject.checked,
     autoCapture: el.cfgAutoCapture.checked,
+    asyncDistill: el.cfgAsyncDistill.checked,
     maxInjectNodes: Number(el.cfgMaxInject.value) || 6,
     maxHops: Number(el.cfgMaxHops.value) || 2,
+    inbox: {
+      enabled: el.cfgInboxEnabled.checked,
+      routeAutoCapture: el.cfgInboxAutoCapture.checked,
+      routeBootstrap: el.cfgInboxBootstrap.checked,
+    },
     nativeSync: {
       enabled: el.cfgSyncEnabled.checked,
       syncGlobalRules: el.cfgSyncGlobal.checked,
@@ -1951,6 +2265,50 @@ el.btnSaveSettings.addEventListener('click', async () => {
   }
 });
 
+async function runDistillRecent(triggerBtn) {
+  const orig = triggerBtn.textContent;
+  triggerBtn.disabled = true;
+  triggerBtn.textContent = '蒸馏中...';
+  try {
+    const res = await callTool('app_distill_recent', { maxConversations: 12 });
+    if (res?.state) {
+      applyState(res.state);
+      closeSettings();
+      openInboxDrawer();
+      const cnt = res.summary?.added?.length || 0;
+      showToast(
+        cnt > 0
+          ? `扫描 ${res.summary?.scanned || 0} 个最近会话，新蒸馏出 ${cnt} 条候选记忆进入待审`
+          : `已扫描 ${res.summary?.scanned || 0} 个最近会话，暂无新的待审记忆`
+      );
+    }
+  } finally {
+    triggerBtn.disabled = false;
+    triggerBtn.textContent = orig;
+  }
+}
+
+el.btnDistillNow.addEventListener('click', () => runDistillRecent(el.btnDistillNow));
+el.btnSettingsDistill.addEventListener('click', () => runDistillRecent(el.btnSettingsDistill));
+
+el.btnPresetLocal8080.addEventListener('click', () => {
+  el.cfgLlmEnabled.checked = true;
+  el.cfgLlmProvider.value = 'openai';
+  el.cfgLlmUrl.value = 'http://127.0.0.1:8080/v1';
+  el.cfgLlmModel.value = 'qwen4-35b-a3b-ud-q6_k_xl';
+  el.cfgLlmKey.value = '';
+  showToast('已填入本机 8080 (Qwen/OpenAI 兼容) 预设，点击「保存配置」生效');
+});
+
+el.btnPresetOllama.addEventListener('click', () => {
+  el.cfgLlmEnabled.checked = true;
+  el.cfgLlmProvider.value = 'ollama';
+  el.cfgLlmUrl.value = 'http://localhost:11434';
+  el.cfgLlmModel.value = 'qwen2.5:7b';
+  el.cfgLlmKey.value = '';
+  showToast('已填入本机 Ollama (11434) 预设，点击「保存配置」生效');
+});
+
 el.btnBootstrapHistory.addEventListener('click', async () => {
   el.btnBootstrapHistory.disabled = true;
   el.btnBootstrapHistory.textContent = '正在扫描历史对话...';
@@ -1961,7 +2319,12 @@ el.btnBootstrapHistory.addEventListener('click', async () => {
       closeSettings();
       fitGraphToView();
       const s = res.summary || {};
-      showToast(`已扫描 ${s.scannedConversations || 0} 个历史会话，提取 ${s.created?.length || 0} 条记忆并同步`);
+      if (s.routedToInbox && (s.created?.length || 0) > 0) {
+        openInboxDrawer();
+        showToast(`已扫描 ${s.scannedConversations || 0} 个会话，提取 ${s.created.length} 条进入待审收件箱`);
+      } else {
+        showToast(`已扫描 ${s.scannedConversations || 0} 个历史会话，提取 ${s.created?.length || 0} 条记忆并同步`);
+      }
     }
   } finally {
     el.btnBootstrapHistory.disabled = false;
@@ -2058,7 +2421,13 @@ app.onhostcontextchanged = (ctx) => {
 let refreshInFlight = false;
 async function silentRefresh() {
   if (!ui.connected || refreshInFlight || document.hidden) return;
-  if (!el.drawer.classList.contains('hidden') || !el.settingsModal.classList.contains('hidden')) return;
+  if (
+    !el.drawer.classList.contains('hidden') ||
+    !el.inboxDrawer.classList.contains('hidden') ||
+    !el.settingsModal.classList.contains('hidden')
+  ) {
+    return;
+  }
   refreshInFlight = true;
   try {
     const res = await callTool('app_get_state', { workspace: ui.workspace || '' });

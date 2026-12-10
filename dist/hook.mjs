@@ -1,10 +1,12 @@
 // src/hook.mjs
-import fs3 from "node:fs";
+import { spawn } from "node:child_process";
+import fs4 from "node:fs";
 import os3 from "node:os";
-import path4 from "node:path";
+import path5 from "node:path";
+import { fileURLToPath } from "node:url";
 
 // src/engine/graph-store.mjs
-import crypto from "node:crypto";
+import crypto2 from "node:crypto";
 import fs from "node:fs";
 import path2 from "node:path";
 
@@ -46,6 +48,7 @@ var CATEGORIES = {
   }
 };
 var CATEGORY_IDS = Object.keys(CATEGORIES);
+var NODE_STATUSES = ["active", "pending", "superseded", "archived"];
 var RELATION_TYPES = [
   "relates_to",
   "uses",
@@ -73,9 +76,19 @@ function createDefaultConfig() {
     // 'auto' | 'dark' | 'light'
     autoInject: true,
     autoCapture: true,
+    asyncDistill: true,
+    captureMode: "inbox",
+    // 'inbox' (safe review first) | 'direct'
     maxInjectNodes: 6,
     maxHops: 2,
     minScore: 0.14,
+    inbox: {
+      enabled: true,
+      routeAutoCapture: true,
+      routeBootstrap: true,
+      detectConflictsOnWrite: true,
+      maxPending: 30
+    },
     nativeSync: {
       enabled: true,
       syncGlobalRules: true,
@@ -106,7 +119,8 @@ function createEmptyGraph() {
     version: 1,
     updatedAt: now,
     nodes: [],
-    edges: []
+    edges: [],
+    dismissedHashes: []
   };
 }
 function normalizeCategory(cat) {
@@ -466,9 +480,283 @@ function cosineSimilarity(vecA, vecB) {
   return Math.max(0, dot / (Math.sqrt(normA) * Math.sqrt(normB)));
 }
 
+// src/engine/conflict-detector.mjs
+import crypto from "node:crypto";
+var CONFLICT_KINDS = {
+  replacement: {
+    id: "replacement",
+    label: "\u7591\u4F3C\u66FF\u4EE3",
+    recommendedAction: "override"
+  },
+  contradiction: {
+    id: "contradiction",
+    label: "\u6B63\u53CD\u51B2\u7A81",
+    recommendedAction: "override"
+  },
+  near_duplicate: {
+    id: "near_duplicate",
+    label: "\u9AD8\u5EA6\u76F8\u4F3C",
+    recommendedAction: "merge"
+  }
+};
+var REPLACEMENT_SIGNAL_RE = /(?:改用|换成|改为|切换为|切换到|不再使用|不再用|别再用|不要再用|不要用|弃用|替换成|替代|取代|instead\s+of|switch\s+to|switched\s+to|replace\s+.{1,24}\s+with|prefer\s+.{1,24}\s+over|rather\s+than)/i;
+var POSITIVE_POLARITY_RE = /(?:必须|务必|一律|统一|总是|优先|使用|采用|开启|启用|保留|默认用|强制|always\b|must\b|prefer\b|use\b|enforce\b|default\s+to)/i;
+var NEGATIVE_POLARITY_RE = /(?:不要|别再|别用|禁止|切忌|千万别|绝不|避免|严禁|禁用|关闭|取消|切勿|never\b|don't\b|do\s+not\b|avoid\b|forbid|ban\b|stop\s+using|disable\b)/i;
+var MUTUALLY_EXCLUSIVE_GROUPS = [
+  {
+    name: "\u5305\u7BA1\u7406\u5668",
+    clusters: [
+      ["npm"],
+      ["yarn"],
+      ["pnpm"],
+      ["bun"]
+    ]
+  },
+  {
+    name: "\u754C\u9762\u4E3B\u9898",
+    clusters: [
+      ["\u6697\u9ED1\u6A21\u5F0F", "\u6DF1\u8272\u6A21\u5F0F", "\u6697\u8272\u6A21\u5F0F", "\u6697\u591C\u6A21\u5F0F", "dark mode", "dark theme", "obsidian"],
+      ["\u6D45\u8272\u6A21\u5F0F", "\u4EAE\u8272\u6A21\u5F0F", "\u767D\u65E5\u6A21\u5F0F", "\u65E5\u95F4\u6A21\u5F0F", "light mode", "light theme", "porcelain"]
+    ]
+  },
+  {
+    name: "\u56DE\u590D\u8BED\u8A00",
+    clusters: [
+      ["\u4E2D\u6587", "\u7B80\u4F53\u4E2D\u6587", "\u6C49\u8BED", "chinese"],
+      ["\u82F1\u6587", "\u82F1\u8BED", "english"]
+    ]
+  },
+  {
+    name: "\u7F29\u8FDB\u98CE\u683C",
+    clusters: [
+      ["tabs", "tab", "\u5236\u8868\u7B26"],
+      ["spaces", "\u7A7A\u683C\u7F29\u8FDB", "2\u7A7A\u683C", "4\u7A7A\u683C"]
+    ]
+  },
+  {
+    name: "\u6784\u5EFA\u5DE5\u5177",
+    clusters: [
+      ["webpack"],
+      ["vite"],
+      ["rspack"],
+      ["parcel"],
+      ["turbopack"]
+    ]
+  },
+  {
+    name: "\u6D4B\u8BD5\u6846\u67B6",
+    clusters: [
+      ["jest"],
+      ["vitest"],
+      ["mocha"],
+      ["ava"]
+    ]
+  },
+  {
+    name: "\u524D\u7AEF\u6846\u67B6",
+    clusters: [
+      ["react", "next.js", "nextjs"],
+      ["vue", "nuxt"],
+      ["svelte", "sveltekit"],
+      ["angular"],
+      ["solidjs", "solid"]
+    ]
+  },
+  {
+    name: "\u6837\u5F0F\u65B9\u6848",
+    clusters: [
+      ["tailwind", "tailwindcss"],
+      ["css modules", "css-modules"],
+      ["styled-components"],
+      ["unocss"]
+    ]
+  },
+  {
+    name: "API\u98CE\u683C",
+    clusters: [
+      ["rest", "restful"],
+      ["graphql"],
+      ["trpc"],
+      ["grpc"]
+    ]
+  },
+  {
+    name: "\u6570\u636E\u5E93",
+    clusters: [
+      ["postgres", "postgresql"],
+      ["mysql", "mariadb"],
+      ["sqlite"],
+      ["mongodb", "mongo"]
+    ]
+  },
+  {
+    name: "\u4EE3\u7801\u68C0\u67E5",
+    clusters: [
+      ["eslint"],
+      ["biome"],
+      ["oxlint"]
+    ]
+  }
+];
+function containsTerm(lowerText, tokenSet, term) {
+  const t = term.toLowerCase();
+  if (/^[a-z0-9.+#_-]+$/.test(t) && !t.includes(" ")) {
+    return tokenSet.has(t);
+  }
+  return lowerText.includes(t);
+}
+function findMatchedExclusiveClusters(text) {
+  const lower = String(text || "").toLowerCase();
+  const tokenSet = new Set(tokenize(lower));
+  const matches = /* @__PURE__ */ new Map();
+  for (const group of MUTUALLY_EXCLUSIVE_GROUPS) {
+    for (let idx = 0; idx < group.clusters.length; idx++) {
+      const cluster = group.clusters[idx];
+      const hit = cluster.find((term) => containsTerm(lower, tokenSet, term));
+      if (hit) {
+        if (!matches.has(group.name)) matches.set(group.name, []);
+        matches.get(group.name).push({ idx, term: hit });
+      }
+    }
+  }
+  return matches;
+}
+function normalizeFingerprint(text) {
+  const normalized = String(text || "").toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "").trim();
+  if (!normalized) return "";
+  return crypto.createHash("sha1").update(normalized).digest("hex").slice(0, 12);
+}
+function isScopeCompatible(candScope, candWsSlug, nodeScope, nodeWsSlug, hasSharedEntity, hasExclusiveMismatch) {
+  if (candScope === "project" && nodeScope === "project") {
+    if (!candWsSlug || !nodeWsSlug) return candWsSlug === nodeWsSlug;
+    return candWsSlug === nodeWsSlug;
+  }
+  if (candScope === "global" && nodeScope === "global") {
+    return true;
+  }
+  return hasSharedEntity || hasExclusiveMismatch;
+}
+function detectConflicts(graph, candidate, { embedding = null, maxResults = 3, minScore = 0.42 } = {}) {
+  if (!graph || !Array.isArray(graph.nodes) || !candidate) return [];
+  const candTitle = String(candidate.title || "").trim();
+  const candContent = String(candidate.content || "").trim();
+  const candText = `${candTitle} ${candContent}`.trim();
+  if (!candText) return [];
+  const candCat = normalizeCategory(candidate.category);
+  const candScope = normalizeScope(candidate.scope, candidate.workspace);
+  const candWsSlug = workspaceSlug(candidate.workspace || "");
+  const candEntities = new Set(
+    (Array.isArray(candidate.entities) ? candidate.entities : []).map((e) => String(e).trim().toLowerCase()).filter((e) => e.length >= 2)
+  );
+  const candHasReplacement = REPLACEMENT_SIGNAL_RE.test(candText);
+  const candHasNeg = NEGATIVE_POLARITY_RE.test(candText);
+  const candHasPos = POSITIVE_POLARITY_RE.test(candText);
+  const candExcl = findMatchedExclusiveClusters(candText);
+  const candEmbedding = Array.isArray(embedding) && embedding.length > 0 ? embedding : Array.isArray(candidate.embedding) && candidate.embedding.length > 0 ? candidate.embedding : null;
+  const results = [];
+  for (const node of graph.nodes) {
+    if (node.status !== "active") continue;
+    if (candidate.id && node.id === candidate.id) continue;
+    const nodeText = `${node.title || ""} ${node.content || ""}`.trim();
+    if (!nodeText) continue;
+    const nodeScope = node.scope || (node.workspace ? "project" : "global");
+    const nodeWsSlug = workspaceSlug(node.workspace || "");
+    const nodeEntities = (node.entities || []).map((e) => String(e).trim().toLowerCase()).filter((e) => e.length >= 2);
+    const sharedEntities = nodeEntities.filter((e) => candEntities.has(e));
+    const nodeExcl = findMatchedExclusiveClusters(nodeText);
+    const exclusiveMismatches = [];
+    for (const [groupName, candHits] of candExcl.entries()) {
+      const nodeHits = nodeExcl.get(groupName);
+      if (!nodeHits) continue;
+      const candIdxSet = new Set(candHits.map((h) => h.idx));
+      const nodeIdxSet = new Set(nodeHits.map((h) => h.idx));
+      const hasDiff = Array.from(candIdxSet).some((i) => !nodeIdxSet.has(i));
+      if (hasDiff) {
+        const oldTerm = nodeHits[0].term;
+        const newTerm = candHits.find((h) => !nodeIdxSet.has(h.idx))?.term || candHits[0].term;
+        exclusiveMismatches.push({ groupName, oldTerm, newTerm });
+      }
+    }
+    if (!isScopeCompatible(
+      candScope,
+      candWsSlug,
+      nodeScope,
+      nodeWsSlug,
+      sharedEntities.length > 0,
+      exclusiveMismatches.length > 0
+    )) {
+      continue;
+    }
+    const lexicalSim = jaccardSimilarity(candText, nodeText);
+    const semanticSim = candEmbedding && Array.isArray(node.embedding) && node.embedding.length > 0 ? cosineSimilarity(candEmbedding, node.embedding) : 0;
+    const sameCategory = candCat === node.category;
+    const isCorrectionPair = candCat === "correction" || node.category === "correction";
+    const nodeHasNeg = NEGATIVE_POLARITY_RE.test(nodeText);
+    const nodeHasPos = POSITIVE_POLARITY_RE.test(nodeText);
+    const polarityFlip = candHasNeg && nodeHasPos && !nodeHasNeg || nodeHasNeg && candHasPos && !candHasNeg;
+    let kind = null;
+    let score = 0;
+    const reasons = [];
+    if (exclusiveMismatches.length > 0 && (sameCategory || isCorrectionPair || sharedEntities.length > 0 || lexicalSim >= 0.14 || candHasReplacement)) {
+      const mm = exclusiveMismatches[0];
+      kind = "replacement";
+      score = 0.72 + Math.min(0.2, lexicalSim * 0.4) + (candHasReplacement ? 0.08 : 0);
+      reasons.push(`\u4E92\u65A5${mm.groupName}: ${mm.oldTerm} -> ${mm.newTerm}`);
+      if (candHasReplacement) reasons.push("\u68C0\u6D4B\u5230\u66FF\u6362/\u53D8\u66F4\u6307\u4EE4");
+    } else if (candHasReplacement && (sharedEntities.length > 0 || lexicalSim >= 0.22 || semanticSim >= 0.72)) {
+      kind = "replacement";
+      score = 0.54 + Math.min(0.22, sharedEntities.length * 0.14) + Math.min(0.2, Math.max(lexicalSim, semanticSim * 0.8) * 0.35);
+      reasons.push("\u68C0\u6D4B\u5230\u66FF\u6362/\u53D8\u66F4\u6307\u4EE4");
+      if (sharedEntities.length > 0) {
+        reasons.push(`\u5171\u4EAB\u5B9E\u4F53: ${sharedEntities.slice(0, 2).join(", ")}`);
+      }
+    }
+    if (!kind && polarityFlip && (sharedEntities.length > 0 || lexicalSim >= 0.25 || semanticSim >= 0.72)) {
+      kind = "contradiction";
+      score = 0.56 + Math.min(0.22, sharedEntities.length * 0.14) + Math.min(0.2, Math.max(lexicalSim, semanticSim * 0.8) * 0.35);
+      reasons.push("\u6B63\u53CD\u7EA6\u675F\u6781\u6027\u76F8\u53CD");
+      if (sharedEntities.length > 0) {
+        reasons.push(`\u5171\u4EAB\u5B9E\u4F53: ${sharedEntities.slice(0, 2).join(", ")}`);
+      }
+    }
+    if (!kind) {
+      const combinedSim = semanticSim > 0 ? Math.max(lexicalSim, semanticSim * 0.92) : lexicalSim;
+      if (sameCategory && combinedSim >= 0.4 || combinedSim >= 0.56 || sameCategory && sharedEntities.length >= 2 && lexicalSim >= 0.28) {
+        kind = "near_duplicate";
+        score = Math.min(0.95, 0.36 + combinedSim * 0.62 + Math.min(0.12, sharedEntities.length * 0.06));
+        if (semanticSim >= 0.78) {
+          reasons.push(`\u8BED\u4E49\u9AD8\u5EA6\u76F8\u4F3C (${Math.round(semanticSim * 100)}%)`);
+        } else {
+          reasons.push(`\u5185\u5BB9\u9AD8\u5EA6\u76F8\u4F3C (${Math.round(lexicalSim * 100)}%)`);
+        }
+        if (sharedEntities.length > 0) {
+          reasons.push(`\u5171\u4EAB\u5B9E\u4F53: ${sharedEntities.slice(0, 2).join(", ")}`);
+        }
+      }
+    }
+    if (kind && score >= minScore) {
+      const meta = CONFLICT_KINDS[kind];
+      results.push({
+        targetId: node.id,
+        targetTitle: node.title,
+        targetContent: node.content,
+        targetCategory: node.category,
+        targetScope: nodeScope,
+        targetWorkspace: node.workspace || "",
+        kind,
+        kindLabel: meta.label,
+        recommendedAction: meta.recommendedAction,
+        score: Number(Math.min(0.99, score).toFixed(3)),
+        reasons: reasons.slice(0, 3)
+      });
+    }
+  }
+  return results.sort((a, b) => b.score - a.score).slice(0, maxResults);
+}
+
 // src/engine/graph-store.mjs
 function shortId(prefix) {
-  return `${prefix}_${crypto.randomBytes(5).toString("hex")}`;
+  return `${prefix}_${crypto2.randomBytes(5).toString("hex")}`;
 }
 function atomicWriteJson(filePath, data) {
   fs.mkdirSync(path2.dirname(filePath), { recursive: true });
@@ -500,6 +788,7 @@ var GraphStore = class {
     return {
       ...defaults,
       ...saved,
+      inbox: { ...defaults.inbox, ...saved.inbox || {} },
       nativeSync: { ...defaults.nativeSync, ...saved.nativeSync || {} },
       embedding: { ...defaults.embedding, ...saved.embedding || {} },
       llm: { ...defaults.llm, ...saved.llm || {} }
@@ -510,6 +799,7 @@ var GraphStore = class {
     const next = {
       ...current,
       ...patch,
+      inbox: { ...current.inbox, ...patch.inbox || {} },
       nativeSync: { ...current.nativeSync, ...patch.nativeSync || {} },
       embedding: { ...current.embedding, ...patch.embedding || {} },
       llm: { ...current.llm, ...patch.llm || {} }
@@ -521,6 +811,9 @@ var GraphStore = class {
     const graph = safeReadJson(this.graphPath, null);
     if (!graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
       return createEmptyGraph();
+    }
+    if (!Array.isArray(graph.dismissedHashes)) {
+      graph.dismissedHashes = [];
     }
     return graph;
   }
@@ -570,11 +863,12 @@ var GraphStore = class {
       Math.max(1, Number(input.importance ?? CATEGORIES[category].defaultImportance))
     );
     const confidence = Math.min(1, Math.max(0.1, Number(input.confidence ?? 0.9)));
+    const targetStatus = NODE_STATUSES.includes(input.status) ? input.status : "active";
     let existing = input.id ? graph.nodes.find((n) => n.id === input.id) : null;
     if (!existing && !input.forceNew) {
       const candidateText = `${title} ${content}`;
       existing = graph.nodes.find((n) => {
-        if (n.status !== "active" || n.category !== category) return false;
+        if (n.status !== targetStatus || n.category !== category) return false;
         if (n.title.trim().toLowerCase() === title.toLowerCase()) return true;
         return jaccardSimilarity(`${n.title} ${n.content}`, candidateText) >= 0.78;
       });
@@ -591,7 +885,12 @@ var GraphStore = class {
       existing.workspace = scope === "project" ? workspace || existing.workspace || "" : "";
       existing.importance = Math.max(existing.importance || 3, importance);
       existing.confidence = confidence;
-      existing.status = input.status || "active";
+      existing.status = targetStatus;
+      if (input.pendingMeta !== void 0) {
+        existing.pendingMeta = input.pendingMeta || void 0;
+      } else if (targetStatus === "active") {
+        delete existing.pendingMeta;
+      }
       if (input.originFile) existing.originFile = input.originFile;
       if (input.originKey) existing.originKey = input.originKey;
       if (Array.isArray(input.embedding) && input.embedding.length > 0) {
@@ -614,7 +913,8 @@ var GraphStore = class {
         source: input.source || "agent",
         originFile: input.originFile || void 0,
         originKey: input.originKey || void 0,
-        status: "active",
+        status: targetStatus,
+        pendingMeta: targetStatus === "pending" ? input.pendingMeta || void 0 : void 0,
         embedding: Array.isArray(input.embedding) ? input.embedding : void 0,
         accessCount: 0,
         createdAt: now,
@@ -624,6 +924,7 @@ var GraphStore = class {
       graph.nodes.push(node);
     }
     const createdEdges = [];
+    let conflicts = [];
     if (input.supersedesId && input.supersedesId !== node.id) {
       const oldNode = graph.nodes.find((n) => n.id === input.supersedesId);
       if (oldNode) {
@@ -640,7 +941,7 @@ var GraphStore = class {
         if (edge) createdEdges.push(edge);
       }
     }
-    if (Array.isArray(input.links)) {
+    if (node.status === "active" && Array.isArray(input.links)) {
       for (const link of input.links) {
         let targetNode = null;
         if (link.targetId) {
@@ -664,7 +965,25 @@ var GraphStore = class {
         }
       }
     }
-    const nodeEntitySet = new Set(node.entities.map((e) => e.toLowerCase()));
+    if (node.status === "active") {
+      createdEdges.push(...this._autoLinkNodeInGraph(graph, node));
+      if (input.detectConflicts && !input.supersedesId) {
+        conflicts = detectConflicts(graph, node, { embedding: node.embedding });
+      }
+    }
+    this.saveGraph(graph);
+    this.appendEvent(`node_${action}`, {
+      id: node.id,
+      category: node.category,
+      status: node.status,
+      title: node.title,
+      edgesCreated: createdEdges.length
+    });
+    return { action, node, createdEdges, conflicts };
+  }
+  _autoLinkNodeInGraph(graph, node) {
+    const createdEdges = [];
+    const nodeEntitySet = new Set((node.entities || []).map((e) => e.toLowerCase()));
     const nodeWsSlug = workspaceSlug(node.workspace);
     for (const other of graph.nodes) {
       if (other.id === node.id || other.status !== "active") continue;
@@ -695,14 +1014,252 @@ var GraphStore = class {
         if (edge) createdEdges.push(edge);
       }
     }
+    return createdEdges;
+  }
+  isDismissed(text) {
+    const fp = normalizeFingerprint(text);
+    if (!fp) return false;
+    const graph = this.loadGraph();
+    return Array.isArray(graph.dismissedHashes) && graph.dismissedHashes.includes(fp);
+  }
+  _recordDismissedHash(graph, text) {
+    const fp = normalizeFingerprint(text);
+    if (!fp) return;
+    if (!Array.isArray(graph.dismissedHashes)) graph.dismissedHashes = [];
+    graph.dismissedHashes = graph.dismissedHashes.filter((h) => h !== fp);
+    graph.dismissedHashes.push(fp);
+    if (graph.dismissedHashes.length > 200) {
+      graph.dismissedHashes = graph.dismissedHashes.slice(-200);
+    }
+  }
+  checkConflicts(candidate, { embedding = null, maxResults = 3 } = {}) {
+    const graph = this.loadGraph();
+    return detectConflicts(graph, candidate, { embedding, maxResults });
+  }
+  enqueuePendingNode(input, { maxPending = 30 } = {}) {
+    const graph = this.loadGraph();
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const category = normalizeCategory(input.category);
+    const title = String(input.title || "").trim() || String(input.content || "").trim().slice(0, 22);
+    const content = String(input.content || input.title || "").trim();
+    if (!content) {
+      throw new Error("Memory content cannot be empty.");
+    }
+    const fp = normalizeFingerprint(content);
+    if (fp && graph.dismissedHashes.includes(fp)) {
+      return { action: "skipped_dismissed", node: null, conflicts: [] };
+    }
+    const candidateText = `${title} ${content}`;
+    const exactDup = graph.nodes.find((n) => {
+      if (n.status !== "active" && n.status !== "pending") return false;
+      if (n.title.trim().toLowerCase() === title.toLowerCase() && n.category === category) return true;
+      return jaccardSimilarity(`${n.title} ${n.content}`, candidateText) >= 0.78;
+    });
+    if (exactDup) {
+      return { action: "skipped_duplicate", node: exactDup, conflicts: [] };
+    }
+    const entities = Array.from(
+      new Set(
+        (Array.isArray(input.entities) ? input.entities : []).map((e) => String(e).trim()).filter((e) => e.length >= 1 && e.length <= 48)
+      )
+    );
+    const rawWorkspace = normalizeWorkspace(input.workspace || "");
+    const scope = normalizeScope(input.scope, rawWorkspace);
+    const workspace = scope === "project" ? rawWorkspace : "";
+    const importance = Math.min(
+      5,
+      Math.max(1, Number(input.importance ?? CATEGORIES[category].defaultImportance))
+    );
+    const confidence = Math.min(1, Math.max(0.1, Number(input.confidence ?? 0.85)));
+    const candidateObj = {
+      category,
+      scope,
+      title,
+      content,
+      entities,
+      workspace,
+      embedding: Array.isArray(input.embedding) ? input.embedding : void 0
+    };
+    const conflicts = detectConflicts(graph, candidateObj, { embedding: candidateObj.embedding });
+    const node = {
+      id: shortId("mem"),
+      category,
+      scope,
+      title,
+      content,
+      entities,
+      workspace,
+      importance,
+      confidence,
+      source: input.source || "auto_hook",
+      status: "pending",
+      pendingMeta: {
+        capturedAt: now,
+        source: input.source || "auto_hook",
+        rawSnippet: String(input.rawSnippet || content).slice(0, 240),
+        conflicts
+      },
+      embedding: candidateObj.embedding,
+      accessCount: 0,
+      createdAt: now,
+      updatedAt: now,
+      lastAccessedAt: now
+    };
+    graph.nodes.push(node);
+    const pendingList = graph.nodes.filter((n) => n.status === "pending").sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+    if (pendingList.length > maxPending) {
+      const dropIds = new Set(pendingList.slice(0, pendingList.length - maxPending).map((n) => n.id));
+      graph.nodes = graph.nodes.filter((n) => !dropIds.has(n.id));
+    }
     this.saveGraph(graph);
-    this.appendEvent(`node_${action}`, {
+    this.appendEvent("node_pending", {
       id: node.id,
       category: node.category,
       title: node.title,
+      source: node.source,
+      conflictCount: conflicts.length
+    });
+    return { action: "pending", node, conflicts };
+  }
+  reviewPendingNode(id, { action = "approve", targetId = "", patch = {}, embedding = null } = {}) {
+    const graph = this.loadGraph();
+    const idx = graph.nodes.findIndex((n) => n.id === id);
+    if (idx === -1) throw new Error(`Pending memory node not found: ${id}`);
+    const node = graph.nodes[idx];
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const applyPatchToNode = (target, p) => {
+      if (!p || typeof p !== "object") return;
+      if (p.title !== void 0 && String(p.title).trim()) target.title = String(p.title).trim();
+      if (p.content !== void 0 && String(p.content).trim()) target.content = String(p.content).trim();
+      if (p.category !== void 0) target.category = normalizeCategory(p.category);
+      if (p.entities !== void 0) {
+        target.entities = Array.from(
+          new Set(
+            (Array.isArray(p.entities) ? p.entities : String(p.entities).split(/[,，、\s]+/)).map((e) => e.trim()).filter(Boolean)
+          )
+        );
+      }
+      if (p.workspace !== void 0) target.workspace = normalizeWorkspace(p.workspace);
+      if (p.scope !== void 0) {
+        target.scope = normalizeScope(p.scope, target.workspace);
+        if (target.scope === "global") target.workspace = "";
+      } else if (p.workspace !== void 0) {
+        target.scope = target.workspace ? "project" : "global";
+      }
+      if (p.importance !== void 0) {
+        target.importance = Math.min(5, Math.max(1, Number(p.importance)));
+      }
+    };
+    if (action === "dismiss") {
+      graph.nodes.splice(idx, 1);
+      graph.edges = graph.edges.filter((e) => e.source !== id && e.target !== id);
+      this._recordDismissedHash(graph, node.content || node.title);
+      this.saveGraph(graph);
+      this.appendEvent("pending_dismissed", { id, title: node.title });
+      return { action: "dismissed", node };
+    }
+    if (action === "merge") {
+      const target = graph.nodes.find((n) => n.id === targetId && n.status === "active");
+      if (!target) throw new Error(`Target active memory node not found: ${targetId}`);
+      const nextContent = patch?.content && String(patch.content).trim() ? String(patch.content).trim() : target.content.includes(node.content) ? target.content : `${target.content.replace(/[。；;.\s]+$/, "")}\uFF1B${node.content}`;
+      target.content = nextContent;
+      if (patch?.title && String(patch.title).trim()) {
+        target.title = String(patch.title).trim();
+      }
+      target.entities = Array.from(/* @__PURE__ */ new Set([...target.entities || [], ...node.entities || []]));
+      target.importance = Math.max(target.importance || 3, node.importance || 3);
+      if (Array.isArray(embedding) && embedding.length > 0) target.embedding = embedding;
+      target.updatedAt = now;
+      graph.nodes.splice(idx, 1);
+      const createdEdges2 = this._autoLinkNodeInGraph(graph, target);
+      this.saveGraph(graph);
+      this.appendEvent("pending_merged", {
+        pendingId: id,
+        targetId: target.id,
+        title: target.title
+      });
+      return { action: "merged", node: target, removedPendingId: id, createdEdges: createdEdges2 };
+    }
+    if (action === "override") {
+      const target = graph.nodes.find((n) => n.id === targetId && n.status === "active");
+      if (!target) throw new Error(`Target active memory node not found: ${targetId}`);
+      applyPatchToNode(node, patch);
+      node.status = "active";
+      delete node.pendingMeta;
+      if (Array.isArray(embedding) && embedding.length > 0) node.embedding = embedding;
+      node.updatedAt = now;
+      target.status = "superseded";
+      target.updatedAt = now;
+      const createdEdges2 = [];
+      const overrideEdge = this._ensureEdgeInGraph(graph, {
+        source: node.id,
+        target: target.id,
+        relation: "overrides",
+        label: "\u8986\u76D6\u7EA0\u6B63",
+        weight: 0.95,
+        auto: false
+      });
+      if (overrideEdge) createdEdges2.push(overrideEdge);
+      createdEdges2.push(...this._autoLinkNodeInGraph(graph, node));
+      this.saveGraph(graph);
+      this.appendEvent("pending_overridden", {
+        id: node.id,
+        supersedesId: target.id,
+        title: node.title
+      });
+      return { action: "overridden", node, supersededNode: target, createdEdges: createdEdges2 };
+    }
+    applyPatchToNode(node, patch);
+    node.status = "active";
+    delete node.pendingMeta;
+    if (Array.isArray(embedding) && embedding.length > 0) node.embedding = embedding;
+    node.updatedAt = now;
+    const createdEdges = this._autoLinkNodeInGraph(graph, node);
+    this.saveGraph(graph);
+    this.appendEvent("pending_approved", {
+      id: node.id,
+      title: node.title,
       edgesCreated: createdEdges.length
     });
-    return { action, node, createdEdges };
+    return { action: "approved", node, createdEdges };
+  }
+  bulkReviewPending({ action = "approve_safe" } = {}) {
+    const graph = this.loadGraph();
+    const pendingNodes = graph.nodes.filter((n) => n.status === "pending");
+    if (pendingNodes.length === 0) {
+      return { action, processed: 0, remaining: 0, workspaces: [] };
+    }
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const workspaces = /* @__PURE__ */ new Set();
+    let processed = 0;
+    if (action === "dismiss_all") {
+      const dropIds = new Set(pendingNodes.map((n) => n.id));
+      for (const n of pendingNodes) {
+        this._recordDismissedHash(graph, n.content || n.title);
+      }
+      graph.nodes = graph.nodes.filter((n) => !dropIds.has(n.id));
+      processed = pendingNodes.length;
+      this.saveGraph(graph);
+      this.appendEvent("pending_bulk_dismissed", { count: processed });
+      return { action, processed, remaining: 0, workspaces: [] };
+    }
+    for (const node of pendingNodes) {
+      const freshConflicts = detectConflicts(graph, node, { embedding: node.embedding });
+      if (freshConflicts.length > 0) {
+        node.pendingMeta = { ...node.pendingMeta || {}, conflicts: freshConflicts };
+        continue;
+      }
+      node.status = "active";
+      delete node.pendingMeta;
+      node.updatedAt = now;
+      this._autoLinkNodeInGraph(graph, node);
+      if (node.workspace) workspaces.add(node.workspace);
+      processed++;
+    }
+    const remaining = graph.nodes.filter((n) => n.status === "pending").length;
+    this.saveGraph(graph);
+    this.appendEvent("pending_bulk_approved", { processed, remaining });
+    return { action, processed, remaining, workspaces: Array.from(workspaces) };
   }
   updateNode(id, patch) {
     const graph = this.loadGraph();
@@ -728,8 +1285,9 @@ var GraphStore = class {
     if (patch.importance !== void 0) {
       node.importance = Math.min(5, Math.max(1, Number(patch.importance)));
     }
-    if (patch.status !== void 0 && ["active", "superseded", "archived"].includes(patch.status)) {
+    if (patch.status !== void 0 && NODE_STATUSES.includes(patch.status)) {
       node.status = patch.status;
+      if (patch.status === "active") delete node.pendingMeta;
     }
     if (Array.isArray(patch.embedding)) {
       node.embedding = patch.embedding;
@@ -800,7 +1358,27 @@ var GraphStore = class {
   getState({ includeArchived = false } = {}) {
     const graph = this.loadGraph();
     const config = this.loadConfig();
-    const nodes = includeArchived ? graph.nodes : graph.nodes.filter((n) => n.status !== "archived");
+    const nodes = graph.nodes.filter((n) => {
+      if (n.status === "pending") return false;
+      if (!includeArchived && n.status === "archived") return false;
+      return true;
+    });
+    const rawPending = graph.nodes.filter((n) => n.status === "pending").sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+    const pendingNodes = rawPending.map(({ embedding, ...rest }) => {
+      const freshConflicts = detectConflicts(graph, { ...rest, embedding }, { embedding });
+      return {
+        ...rest,
+        scope: rest.scope || (rest.workspace ? "project" : "global"),
+        hasEmbedding: Array.isArray(embedding) && embedding.length > 0,
+        pendingMeta: {
+          ...rest.pendingMeta || {},
+          conflicts: freshConflicts
+        }
+      };
+    });
+    const conflictPendingCount = pendingNodes.filter(
+      (n) => (n.pendingMeta?.conflicts || []).length > 0
+    ).length;
     const activeIds = new Set(nodes.map((n) => n.id));
     const edges = graph.edges.filter((e) => activeIds.has(e.source) && activeIds.has(e.target));
     const counts = { workflow: 0, user: 0, project: 0, correction: 0 };
@@ -838,6 +1416,9 @@ var GraphStore = class {
       projectCounts,
       totalActive: Object.values(counts).reduce((a, b) => a + b, 0),
       totalEdges: edges.length,
+      pendingCount: pendingNodes.length,
+      conflictPendingCount,
+      pendingNodes,
       workspaces: Array.from(workspaces),
       nodes: lightNodes,
       edges
@@ -928,6 +1509,74 @@ var GraphStore = class {
   }
 };
 
+// src/engine/inbox-store.mjs
+import fs2 from "node:fs";
+import path3 from "node:path";
+function atomicWriteJson2(filePath, data) {
+  fs2.mkdirSync(path3.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs2.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
+  fs2.renameSync(tmpPath, filePath);
+}
+function safeReadJson2(filePath, fallback) {
+  try {
+    if (!fs2.existsSync(filePath)) return fallback;
+    const raw = fs2.readFileSync(filePath, "utf8");
+    if (!raw.trim()) return fallback;
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+var InboxStore = class {
+  constructor(dataDir) {
+    this.dataDir = dataDir;
+    this.hookStatusPath = path3.join(dataDir, "hook-status.json");
+    this.distillStatePath = path3.join(dataDir, "distill-state.json");
+    fs2.mkdirSync(dataDir, { recursive: true });
+  }
+  loadDistillState() {
+    const data = safeReadJson2(this.distillStatePath, null);
+    return {
+      distilledTurns: data?.distilledTurns && typeof data.distilledTurns === "object" ? data.distilledTurns : {}
+    };
+  }
+  hasDistilledTurn(turnKey) {
+    if (!turnKey) return false;
+    return Boolean(this.loadDistillState().distilledTurns[turnKey]);
+  }
+  markTurnDistilled(turnKey) {
+    if (!turnKey) return;
+    const state = this.loadDistillState();
+    state.distilledTurns[turnKey] = (/* @__PURE__ */ new Date()).toISOString();
+    const keys = Object.keys(state.distilledTurns);
+    if (keys.length > 400) {
+      for (const oldKey of keys.slice(0, keys.length - 400)) {
+        delete state.distilledTurns[oldKey];
+      }
+    }
+    atomicWriteJson2(this.distillStatePath, state);
+  }
+  loadHookStatus() {
+    return safeReadJson2(this.hookStatusPath, {
+      lastSessionStartAt: null,
+      lastPreInvocationAt: null,
+      lastStopAt: null,
+      lastDistillAt: null,
+      totalInjections: 0,
+      totalDistilled: 0,
+      lastEvent: null
+    });
+  }
+  recordHookEvent(patch) {
+    try {
+      const curr = this.loadHookStatus();
+      atomicWriteJson2(this.hookStatusPath, { ...curr, ...patch });
+    } catch {
+    }
+  }
+};
+
 // src/engine/retriever.mjs
 function retrieveSubgraph(graph, {
   query = "",
@@ -944,7 +1593,7 @@ function retrieveSubgraph(graph, {
   const allowedCats = Array.isArray(categories) && categories.length > 0 ? new Set(categories.map(normalizeCategory)) : null;
   const activeWsSlug = workspaceSlug(workspace);
   const activeNodes = graph.nodes.filter((n) => {
-    if (n.status === "archived") return false;
+    if (n.status === "archived" || n.status === "pending") return false;
     if (!includeSuperseded && n.status === "superseded") return false;
     if (allowedCats && !allowedCats.has(n.category)) return false;
     const nodeScope = n.scope || (n.workspace ? "project" : "global");
@@ -1125,10 +1774,10 @@ function formatPromptBlock(nodes, edges, nodeById = null) {
 }
 
 // src/engine/native-sync.mjs
-import crypto2 from "node:crypto";
-import fs2 from "node:fs";
+import crypto3 from "node:crypto";
+import fs3 from "node:fs";
 import os2 from "node:os";
-import path3 from "node:path";
+import path4 from "node:path";
 
 // src/engine/external-ai.mjs
 var CORRECTION_RE = /(不要|别再|禁止|切忌|千万别|以后别|纠正|修正|错了|不应该|务必不要|避免|改用|必须先|never\b|don't\b|do not\b|stop\s+doing|avoid\b|correction:|instead\s+of)/i;
@@ -1205,47 +1854,47 @@ var SECTION_ORDER = [
   { id: "project", heading: "\u9879\u76EE\u7EA6\u5B9A\u4E0E\u80CC\u666F" }
 ];
 function sha1(text) {
-  return crypto2.createHash("sha1").update(String(text || ""), "utf8").digest("hex");
+  return crypto3.createHash("sha1").update(String(text || ""), "utf8").digest("hex");
 }
 function safeReadText(filePath) {
   try {
-    if (!fs2.existsSync(filePath)) return null;
-    return fs2.readFileSync(filePath, "utf8");
+    if (!fs3.existsSync(filePath)) return null;
+    return fs3.readFileSync(filePath, "utf8");
   } catch {
     return null;
   }
 }
 function safeStatMtime(filePath) {
   try {
-    return fs2.statSync(filePath).mtimeMs;
+    return fs3.statSync(filePath).mtimeMs;
   } catch {
     return 0;
   }
 }
 function atomicWriteText(filePath, content) {
-  fs2.mkdirSync(path3.dirname(filePath), { recursive: true });
+  fs3.mkdirSync(path4.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs2.writeFileSync(tmpPath, content, "utf8");
-  fs2.renameSync(tmpPath, filePath);
+  fs3.writeFileSync(tmpPath, content, "utf8");
+  fs3.renameSync(tmpPath, filePath);
 }
 function toFsPath(normPath) {
   if (!normPath) return "";
-  return path3.resolve(normPath);
+  return path4.resolve(normPath);
 }
 function discoverAntigravityProjects({ homeDir = os2.homedir(), extraWorkspaces = [] } = {}) {
-  const projectsDir = path3.join(homeDir, ".gemini", "config", "projects");
+  const projectsDir = path4.join(homeDir, ".gemini", "config", "projects");
   const seen = /* @__PURE__ */ new Map();
-  if (fs2.existsSync(projectsDir)) {
+  if (fs3.existsSync(projectsDir)) {
     let entries = [];
     try {
-      entries = fs2.readdirSync(projectsDir);
+      entries = fs3.readdirSync(projectsDir);
     } catch {
       entries = [];
     }
     for (const file of entries) {
       if (!file.endsWith(".json")) continue;
       try {
-        const raw = fs2.readFileSync(path3.join(projectsDir, file), "utf8");
+        const raw = fs3.readFileSync(path4.join(projectsDir, file), "utf8");
         const data = JSON.parse(raw);
         if (data.sidecar) continue;
         const resources = data.projectResources?.resources || [];
@@ -1255,13 +1904,13 @@ function discoverAntigravityProjects({ homeDir = os2.homedir(), extraWorkspaces 
           if (!norm) continue;
           const key = norm.toLowerCase();
           const fsPath = toFsPath(norm);
-          if (!fs2.existsSync(fsPath)) continue;
+          if (!fs3.existsSync(fsPath)) continue;
           if (!seen.has(key)) {
             seen.set(key, {
               id: data.id || key,
               name: data.name || workspaceSlug(norm) || norm,
               path: norm,
-              managedFile: normalizeWorkspace(path3.join(fsPath, ".agents", "rules", MANAGED_PROJECT_FILENAME))
+              managedFile: normalizeWorkspace(path4.join(fsPath, ".agents", "rules", MANAGED_PROJECT_FILENAME))
             });
           }
         }
@@ -1274,24 +1923,24 @@ function discoverAntigravityProjects({ homeDir = os2.homedir(), extraWorkspaces 
     if (!norm) continue;
     const key = norm.toLowerCase();
     const fsPath = toFsPath(norm);
-    if (!seen.has(key) && fs2.existsSync(fsPath)) {
+    if (!seen.has(key) && fs3.existsSync(fsPath)) {
       seen.set(key, {
         id: key,
         name: workspaceSlug(norm) || norm,
         path: norm,
-        managedFile: normalizeWorkspace(path3.join(fsPath, ".agents", "rules", MANAGED_PROJECT_FILENAME))
+        managedFile: normalizeWorkspace(path4.join(fsPath, ".agents", "rules", MANAGED_PROJECT_FILENAME))
       });
     }
   }
   return Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
 }
 function getGlobalManagedPath(homeDir = os2.homedir()) {
-  return path3.join(homeDir, ".gemini", "config", "rules", MANAGED_GLOBAL_FILENAME);
+  return path4.join(homeDir, ".gemini", "config", "rules", MANAGED_GLOBAL_FILENAME);
 }
 function getProjectManagedPath(workspacePath) {
   const fsPath = toFsPath(normalizeWorkspace(workspacePath));
   if (!fsPath) return "";
-  return path3.join(fsPath, ".agents", "rules", MANAGED_PROJECT_FILENAME);
+  return path4.join(fsPath, ".agents", "rules", MANAGED_PROJECT_FILENAME);
 }
 function renderManagedMarkdown({ scope, projectName = "", nodes = [] }) {
   const active = nodes.filter((n) => n.status === "active" && n.source !== "native_md").sort((a, b) => (b.importance || 3) - (a.importance || 3) || String(b.updatedAt).localeCompare(String(a.updatedAt)));
@@ -1392,7 +2041,7 @@ function parseManagedMarkdown(markdown, { scope, workspace = "" }) {
 }
 function parseNativeUserMarkdown(markdown, { filePath, scope, workspace = "" }) {
   const items = [];
-  const fileLabel = path3.basename(filePath);
+  const fileLabel = path4.basename(filePath);
   const stripped = String(markdown || "").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
   const lines = stripped.split(/\r?\n/);
   let currentHeading = fileLabel.replace(/\.md$/i, "");
@@ -1462,14 +2111,14 @@ var NativeMemorySync = class {
   constructor(store, { homeDir = process.env.MEMGRAPH_HOME_DIR || os2.homedir() } = {}) {
     this.store = store;
     this.homeDir = homeDir;
-    this.syncStatePath = path3.join(store.dataDir, "sync-state.json");
+    this.syncStatePath = path4.join(store.dataDir, "sync-state.json");
   }
   loadSyncState() {
     try {
-      if (!fs2.existsSync(this.syncStatePath)) {
+      if (!fs3.existsSync(this.syncStatePath)) {
         return { files: {}, managedFiles: [], lastSyncAt: null };
       }
-      const parsed = JSON.parse(fs2.readFileSync(this.syncStatePath, "utf8"));
+      const parsed = JSON.parse(fs3.readFileSync(this.syncStatePath, "utf8"));
       return {
         files: parsed.files || {},
         managedFiles: Array.isArray(parsed.managedFiles) ? parsed.managedFiles : [],
@@ -1494,20 +2143,20 @@ var NativeMemorySync = class {
     const globalManaged = getGlobalManagedPath(this.homeDir);
     const globalUserFiles = [];
     const globalCandidates = [
-      path3.join(this.homeDir, ".gemini", "GEMINI.md"),
-      path3.join(this.homeDir, ".gemini", "AGENTS.md"),
-      path3.join(this.homeDir, ".gemini", "config", "GEMINI.md"),
-      path3.join(this.homeDir, ".gemini", "config", "AGENTS.md")
+      path4.join(this.homeDir, ".gemini", "GEMINI.md"),
+      path4.join(this.homeDir, ".gemini", "AGENTS.md"),
+      path4.join(this.homeDir, ".gemini", "config", "GEMINI.md"),
+      path4.join(this.homeDir, ".gemini", "config", "AGENTS.md")
     ];
     for (const p of globalCandidates) {
-      if (fs2.existsSync(p)) globalUserFiles.push(p);
+      if (fs3.existsSync(p)) globalUserFiles.push(p);
     }
-    const globalRulesDir = path3.join(this.homeDir, ".gemini", "config", "rules");
-    if (fs2.existsSync(globalRulesDir)) {
+    const globalRulesDir = path4.join(this.homeDir, ".gemini", "config", "rules");
+    if (fs3.existsSync(globalRulesDir)) {
       try {
-        for (const f of fs2.readdirSync(globalRulesDir)) {
+        for (const f of fs3.readdirSync(globalRulesDir)) {
           if (f.endsWith(".md") && f !== MANAGED_GLOBAL_FILENAME) {
-            globalUserFiles.push(path3.join(globalRulesDir, f));
+            globalUserFiles.push(path4.join(globalRulesDir, f));
           }
         }
       } catch {
@@ -1517,16 +2166,16 @@ var NativeMemorySync = class {
       const fsRoot = toFsPath(proj.path);
       const userFiles = [];
       for (const rel of ["GEMINI.md", "AGENTS.md", "MEMORY.md"]) {
-        const full = path3.join(fsRoot, rel);
-        if (fs2.existsSync(full)) userFiles.push(full);
+        const full = path4.join(fsRoot, rel);
+        if (fs3.existsSync(full)) userFiles.push(full);
       }
-      for (const rulesRel of [path3.join(".agents", "rules"), path3.join(".agent", "rules")]) {
-        const dir = path3.join(fsRoot, rulesRel);
-        if (!fs2.existsSync(dir)) continue;
+      for (const rulesRel of [path4.join(".agents", "rules"), path4.join(".agent", "rules")]) {
+        const dir = path4.join(fsRoot, rulesRel);
+        if (!fs3.existsSync(dir)) continue;
         try {
-          for (const f of fs2.readdirSync(dir)) {
+          for (const f of fs3.readdirSync(dir)) {
             if (f.endsWith(".md") && f !== MANAGED_PROJECT_FILENAME) {
-              userFiles.push(path3.join(dir, f));
+              userFiles.push(path4.join(dir, f));
             }
           }
         } catch {
@@ -1560,7 +2209,7 @@ var NativeMemorySync = class {
     let removed = 0;
     let dirty = false;
     const reconcileManagedFile = (filePath, scope, workspace) => {
-      if (!fs2.existsSync(filePath)) return;
+      if (!fs3.existsSync(filePath)) return;
       const normKey = normalizeWorkspace(filePath).toLowerCase();
       const mtime = safeStatMtime(filePath);
       const prev = syncState.files[normKey];
@@ -1761,9 +2410,9 @@ var NativeMemorySync = class {
     const writeOrRemove = (filePath, content, nodeIds) => {
       const normKey = normalizeWorkspace(filePath).toLowerCase();
       if (!config.enabled || !content) {
-        if (fs2.existsSync(filePath)) {
+        if (fs3.existsSync(filePath)) {
           try {
-            fs2.unlinkSync(filePath);
+            fs3.unlinkSync(filePath);
             removedFiles.push(normalizeWorkspace(filePath));
           } catch {
           }
@@ -1774,7 +2423,7 @@ var NativeMemorySync = class {
       activeManagedSet.add(normalizeWorkspace(filePath));
       const hash = sha1(content);
       const prev = syncState.files[normKey];
-      if (prev && prev.hash === hash && fs2.existsSync(filePath)) {
+      if (prev && prev.hash === hash && fs3.existsSync(filePath)) {
         syncState.files[normKey] = {
           kind: "managed",
           mtime: safeStatMtime(filePath),
@@ -1820,7 +2469,7 @@ var NativeMemorySync = class {
       for (const [key, list] of nodesByProj.entries()) {
         const proj = projByKey.get(key);
         const wsPath = proj?.path || list[0].workspace;
-        if (!fs2.existsSync(toFsPath(wsPath))) continue;
+        if (!fs3.existsSync(toFsPath(wsPath))) continue;
         const projFile = getProjectManagedPath(wsPath);
         const md = renderManagedMarkdown({
           scope: "project",
@@ -1872,7 +2521,7 @@ var NativeMemorySync = class {
     const syncState = this.loadSyncState();
     const projects = this.getProjects(extraWorkspaces);
     const globalPath = normalizeWorkspace(getGlobalManagedPath(this.homeDir));
-    const globalExists = fs2.existsSync(getGlobalManagedPath(this.homeDir));
+    const globalExists = fs3.existsSync(getGlobalManagedPath(this.homeDir));
     return {
       lastSyncAt: syncState.lastSyncAt,
       globalManagedPath: globalPath,
@@ -1950,31 +2599,53 @@ function extractHighSignalMemories(rawText, { workspace = "", maxItems = 2 } = {
   }
   return results;
 }
-function captureFromTurn(store, nativeSync, { userInput = "", workspace = "", source = "auto_hook" } = {}) {
+function captureFromTurn(store, nativeSync, { userInput = "", workspace = "", source = "auto_hook", routeToInbox = null } = {}) {
   const candidates = extractHighSignalMemories(userInput, { workspace, maxItems: 2 });
-  if (candidates.length === 0) return { captured: [] };
+  if (candidates.length === 0) return { captured: [], pending: [], routedToInbox: false };
+  const config = store.loadConfig();
+  const useInbox = typeof routeToInbox === "boolean" ? routeToInbox : Boolean(config.inbox?.enabled && config.inbox?.routeAutoCapture);
   const graph = store.loadGraph();
-  const existingTexts = graph.nodes.filter((n) => n.status === "active").map((n) => `${n.title} ${n.content}`);
+  const dismissedSet = new Set(Array.isArray(graph.dismissedHashes) ? graph.dismissedHashes : []);
+  const existingTexts = graph.nodes.filter((n) => n.status === "active" || n.status === "pending").map((n) => `${n.title} ${n.content}`);
   const captured = [];
+  const pending = [];
   for (const item of candidates) {
+    const fp = normalizeFingerprint(item.content);
+    if (fp && dismissedSet.has(fp)) continue;
     const candidateStr = `${item.title} ${item.content}`;
     const isDup = existingTexts.some((t) => jaccardSimilarity(t, candidateStr) >= 0.65);
     if (isDup) continue;
-    const res = store.upsertNode({
-      ...item,
-      source
-    });
-    existingTexts.push(candidateStr);
-    captured.push(res.node);
+    if (useInbox) {
+      const res = store.enqueuePendingNode(
+        {
+          ...item,
+          source,
+          rawSnippet: item.content
+        },
+        { maxPending: config.inbox?.maxPending || 30 }
+      );
+      if (res.action === "pending" && res.node) {
+        existingTexts.push(candidateStr);
+        pending.push(res.node);
+      }
+    } else {
+      const res = store.upsertNode({
+        ...item,
+        source
+      });
+      existingTexts.push(candidateStr);
+      captured.push(res.node);
+    }
   }
   if (captured.length > 0 && nativeSync) {
     const extraWs = captured.map((n) => n.workspace).filter(Boolean);
     nativeSync.syncToDisk({ extraWorkspaces: extraWs });
   }
-  return { captured };
+  return { captured, pending, routedToInbox: useInbox };
 }
 
 // src/hook.mjs
+var __dirname = path5.dirname(fileURLToPath(import.meta.url));
 function readStdin() {
   return new Promise((resolve) => {
     let data = "";
@@ -1995,27 +2666,49 @@ function readStdin() {
 }
 function getStateFilePath(payload) {
   if (payload?.artifactDirectoryPath) {
-    return path4.join(payload.artifactDirectoryPath, "scratch", ".memgraph_hook_state.json");
+    return path5.join(payload.artifactDirectoryPath, "scratch", ".memgraph_hook_state.json");
   }
-  return path4.join(os3.tmpdir(), "memgraph_hook_state.json");
+  return path5.join(os3.tmpdir(), "memgraph_hook_state.json");
 }
 function loadHookState(filePath) {
   try {
-    if (!fs3.existsSync(filePath)) return {};
-    return JSON.parse(fs3.readFileSync(filePath, "utf8")) || {};
+    if (!fs4.existsSync(filePath)) return {};
+    return JSON.parse(fs4.readFileSync(filePath, "utf8")) || {};
   } catch {
     return {};
   }
 }
 function saveHookState(filePath, state) {
   try {
-    fs3.mkdirSync(path4.dirname(filePath), { recursive: true });
-    fs3.writeFileSync(filePath, JSON.stringify(state), "utf8");
+    fs4.mkdirSync(path5.dirname(filePath), { recursive: true });
+    fs4.writeFileSync(filePath, JSON.stringify(state), "utf8");
   } catch {
   }
 }
 function writeOut(obj) {
   process.stdout.write(JSON.stringify(obj));
+}
+function spawnAsyncDistillWorker({ dataDir, transcriptPath, conversationId, workspace, userInput }) {
+  const workerPath = path5.join(__dirname, "distill-worker.mjs");
+  if (!fs4.existsSync(workerPath)) return false;
+  const args = [
+    workerPath,
+    `--data-dir=${dataDir}`,
+    `--transcript=${transcriptPath || ""}`,
+    `--conversation-id=${conversationId || ""}`,
+    `--workspace=${workspace || ""}`
+  ];
+  const child = spawn(process.execPath, args, {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    env: {
+      ...process.env,
+      MEMGRAPH_LAST_INPUT: String(userInput || "").slice(0, 1500)
+    }
+  });
+  child.unref();
+  return true;
 }
 async function main() {
   const raw = await readStdin();
@@ -2029,39 +2722,66 @@ async function main() {
   const eventName = process.argv[2] || payload.hookEventName || "";
   const dataDir = resolveDataDir(process.argv);
   const store = new GraphStore(dataDir);
+  const inboxStore = new InboxStore(dataDir);
   const config = store.loadConfig();
-  if (!config.enabled || !config.autoInject) {
+  if (!config.enabled) {
     writeOut({});
     return;
   }
+  const workspace = Array.isArray(payload.workspacePaths) && payload.workspacePaths[0] || payload.cwd || "";
+  const convId = payload.conversationId || "default";
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   if (eventName === "Stop") {
-    if (config.autoCapture !== false && (!payload.terminationReason || payload.terminationReason === "NO_TOOL_CALL")) {
-      try {
-        const userInput = String(payload.lastUserInput || "").trim();
-        if (userInput.length >= 8) {
-          const workspace2 = Array.isArray(payload.workspacePaths) && payload.workspacePaths[0] || payload.cwd || "";
-          const convId2 = payload.conversationId || "default";
+    inboxStore.recordHookEvent({ lastStopAt: nowIso, lastEvent: "Stop" });
+    if (!payload.terminationReason || payload.terminationReason === "NO_TOOL_CALL") {
+      const userInput = String(payload.lastUserInput || "").trim();
+      const transcriptPath = String(payload.transcriptPath || "").trim();
+      const routeToInbox = config.inbox?.enabled !== false && config.inbox?.routeAutoCapture !== false;
+      let syncCapturedCount = 0;
+      if (config.autoCapture !== false && userInput.length >= 8) {
+        try {
           const statePath2 = getStateFilePath(payload);
           const hookState2 = loadHookState(statePath2);
-          const convRecord2 = hookState2[convId2] || { injected: {}, capturedHashes: [] };
+          const convRecord2 = hookState2[convId] || { injected: {}, capturedHashes: [] };
           const key = `${userInput.length}:${userInput.slice(0, 64)}`;
           if (!Array.isArray(convRecord2.capturedHashes)) convRecord2.capturedHashes = [];
           if (!convRecord2.capturedHashes.includes(key)) {
             const nativeSync = config.nativeSync?.enabled ? new NativeMemorySync(store) : null;
-            captureFromTurn(store, nativeSync, { userInput, workspace: workspace2, source: "auto_hook" });
+            const capRes = captureFromTurn(store, nativeSync, {
+              userInput,
+              workspace,
+              source: "auto_hook",
+              routeToInbox
+            });
+            syncCapturedCount = (capRes.captured?.length || 0) + (capRes.pending?.length || 0);
             convRecord2.capturedHashes.push(key);
             if (convRecord2.capturedHashes.length > 50) convRecord2.capturedHashes.shift();
-            hookState2[convId2] = convRecord2;
+            hookState2[convId] = convRecord2;
             saveHookState(statePath2, hookState2);
           }
+        } catch {
         }
-      } catch {
+      }
+      if (config.asyncDistill !== false && config.inbox?.enabled !== false && (transcriptPath || userInput.length >= 6 && syncCapturedCount === 0)) {
+        try {
+          spawnAsyncDistillWorker({
+            dataDir,
+            transcriptPath,
+            conversationId: convId,
+            workspace,
+            userInput
+          });
+        } catch {
+        }
       }
     }
     writeOut({});
     return;
   }
-  const workspace = Array.isArray(payload.workspacePaths) && payload.workspacePaths[0] || payload.cwd || "";
+  if (!config.autoInject) {
+    writeOut({});
+    return;
+  }
   if (config.nativeSync?.enabled && (eventName === "SessionStart" || Number(payload.invocationNum || 0) === 0)) {
     try {
       const nativeSync = new NativeMemorySync(store);
@@ -2071,14 +2791,19 @@ async function main() {
   }
   const graph = store.loadGraph();
   if (!graph.nodes || graph.nodes.length === 0) {
+    if (eventName === "SessionStart") {
+      inboxStore.recordHookEvent({ lastSessionStartAt: nowIso, lastEvent: "SessionStart" });
+    } else if (eventName === "PreInvocation" && Number(payload.invocationNum || 0) === 0) {
+      inboxStore.recordHookEvent({ lastPreInvocationAt: nowIso, lastEvent: "PreInvocation" });
+    }
     writeOut({});
     return;
   }
-  const convId = payload.conversationId || "default";
   const statePath = getStateFilePath(payload);
   const hookState = loadHookState(statePath);
   const convRecord = hookState[convId] || { injected: {} };
   if (eventName === "SessionStart") {
+    inboxStore.recordHookEvent({ lastSessionStartAt: nowIso, lastEvent: "SessionStart" });
     const recalled = retrieveSubgraph(graph, {
       query: "",
       workspace,
@@ -2095,6 +2820,9 @@ async function main() {
     }
     hookState[convId] = convRecord;
     saveHookState(statePath, hookState);
+    inboxStore.recordHookEvent({
+      totalInjections: (inboxStore.loadHookStatus().totalInjections || 0) + recalled.nodes.length
+    });
     writeOut({
       injectSteps: [
         {
@@ -2111,6 +2839,7 @@ async function main() {
       writeOut({ injectSteps: [], terminationBehavior: "" });
       return;
     }
+    inboxStore.recordHookEvent({ lastPreInvocationAt: nowIso, lastEvent: "PreInvocation" });
     const userInput = String(payload.lastUserInput || "").trim();
     if (!userInput || userInput.length < 2) {
       writeOut({ injectSteps: [], terminationBehavior: "" });
@@ -2139,6 +2868,9 @@ async function main() {
     }
     hookState[convId] = convRecord;
     saveHookState(statePath, hookState);
+    inboxStore.recordHookEvent({
+      totalInjections: (inboxStore.loadHookStatus().totalInjections || 0) + freshNodes.length
+    });
     writeOut({
       injectSteps: [
         {

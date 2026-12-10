@@ -38,6 +38,8 @@ export const CATEGORIES = {
 
 export const CATEGORY_IDS = Object.keys(CATEGORIES);
 
+export const NODE_STATUSES = ['active', 'pending', 'superseded', 'archived'];
+
 export const RELATION_TYPES = [
   'relates_to',
   'uses',
@@ -66,9 +68,18 @@ export function createDefaultConfig() {
     uiTheme: 'auto', // 'auto' | 'dark' | 'light'
     autoInject: true,
     autoCapture: true,
+    asyncDistill: true,
+    captureMode: 'inbox', // 'inbox' (safe review first) | 'direct'
     maxInjectNodes: 6,
     maxHops: 2,
     minScore: 0.14,
+    inbox: {
+      enabled: true,
+      routeAutoCapture: true,
+      routeBootstrap: true,
+      detectConflictsOnWrite: true,
+      maxPending: 30,
+    },
     nativeSync: {
       enabled: true,
       syncGlobalRules: true,
@@ -99,6 +110,7 @@ export function createEmptyGraph() {
     updatedAt: now,
     nodes: [],
     edges: [],
+    dismissedHashes: [],
   };
 }
 

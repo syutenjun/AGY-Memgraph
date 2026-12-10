@@ -27,7 +27,7 @@ export function retrieveSubgraph(
   const activeWsSlug = workspaceSlug(workspace);
 
   const activeNodes = graph.nodes.filter((n) => {
-    if (n.status === 'archived') return false;
+    if (n.status === 'archived' || n.status === 'pending') return false;
     if (!includeSuperseded && n.status === 'superseded') return false;
     if (allowedCats && !allowedCats.has(n.category)) return false;
     const nodeScope = n.scope || (n.workspace ? 'project' : 'global');

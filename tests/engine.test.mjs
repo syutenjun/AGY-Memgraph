@@ -10,6 +10,10 @@ import { GraphStore } from '../src/engine/graph-store.mjs';
 import { retrieveSubgraph } from '../src/engine/retriever.mjs';
 import { parseMemoryLocally } from '../src/engine/external-ai.mjs';
 import { tokenize } from '../src/engine/tokenizer.mjs';
+import { detectConflicts } from '../src/engine/conflict-detector.mjs';
+import { captureFromTurn } from '../src/engine/auto-capture.mjs';
+import { InboxStore } from '../src/engine/inbox-store.mjs';
+import { distillConversationToInbox } from '../src/engine/distiller.mjs';
 import {
   NativeMemorySync,
   getGlobalManagedPath,
@@ -424,7 +428,7 @@ test('Stop hook auto-captures high-signal directives while ignoring casual chat 
     });
     assert.equal(store.getState().totalActive, 0);
 
-    // 3. Genuine long-term directive -> auto-captured & synced to memgraph-global.md
+    // 3. Genuine long-term directive -> routes to Pending Inbox by default (does NOT pollute active graph or .md)
     await runStop({
       conversationId: 'c-stop-1',
       terminationReason: 'NO_TOOL_CALL',
@@ -432,12 +436,467 @@ test('Stop hook auto-captures high-signal directives while ignoring casual chat 
       artifactDirectoryPath: artifactDir,
     });
     const st = store.getState();
-    assert.equal(st.totalActive, 1);
-    assert.equal(st.nodes[0].category, 'correction');
-    assert.equal(st.nodes[0].scope, 'global');
+    assert.equal(st.totalActive, 0);
+    assert.equal(st.pendingCount, 1);
+    assert.equal(st.pendingNodes[0].category, 'correction');
+    assert.equal(st.pendingNodes[0].scope, 'global');
+    assert.equal(fs.existsSync(getGlobalManagedPath(fakeHome)), false);
+
+    // Pending nodes must NEVER leak into Graph RAG retrieval
+    const leaked = retrieveSubgraph(store.loadGraph(), { query: 'git push 确认' });
+    assert.equal(leaked.nodes.length, 0);
+
+    // 4. When inbox.enabled === false, falls back to v1.0 direct write & immediate .md sync
+    store.saveConfig({ inbox: { enabled: false } });
+    await runStop({
+      conversationId: 'c-stop-2',
+      terminationReason: 'NO_TOOL_CALL',
+      lastUserInput: '记住回复请一律使用简体中文并且结论先行。',
+      artifactDirectoryPath: artifactDir,
+    });
+    const st2 = store.getState();
+    assert.equal(st2.totalActive, 1);
     assert.ok(fs.existsSync(getGlobalManagedPath(fakeHome)));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+    fs.rmSync(artifactDir, { recursive: true, force: true });
+  }
+});
+
+test('Conflict detector identifies replacement, polarity contradiction, near-duplicate, and respects project scope', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new GraphStore(dir);
+    const npmNode = store.upsertNode({
+      category: 'workflow',
+      scope: 'global',
+      title: '包管理器规范',
+      content: '项目统一使用 npm 安装依赖',
+      entities: ['npm', '包管理器'],
+    }).node;
+
+    const langNode = store.upsertNode({
+      category: 'workflow',
+      scope: 'global',
+      title: '回复语言习惯',
+      content: '回答一律使用简体中文输出',
+      entities: ['中文', '回复风格'],
+    }).node;
+
+    const projANode = store.upsertNode({
+      category: 'project',
+      scope: 'project',
+      workspace: 'C:/code/repo-a',
+      title: 'Repo A 构建器',
+      content: '本项目统一使用 webpack 打包',
+      entities: ['webpack'],
+    }).node;
+
+    const graph = store.loadGraph();
+
+    // 1. Replacement (mutually exclusive tool switch: npm -> pnpm)
+    const cReplace = detectConflicts(graph, {
+      category: 'correction',
+      scope: 'global',
+      title: '改用 pnpm',
+      content: '以后不要用 npm，统一改用 pnpm 安装依赖',
+      entities: ['npm', 'pnpm'],
+    });
+    assert.ok(cReplace.length > 0);
+    assert.equal(cReplace[0].targetId, npmNode.id);
+    assert.equal(cReplace[0].kind, 'replacement');
+    assert.equal(cReplace[0].recommendedAction, 'override');
+
+    // 2. Polarity contradiction
+    const cContra = detectConflicts(graph, {
+      category: 'correction',
+      scope: 'global',
+      title: '禁用中文回复',
+      content: '不要使用中文回复，改为英文',
+      entities: ['中文', '回复风格'],
+    });
+    assert.ok(cContra.length > 0);
+    assert.equal(cContra[0].targetId, langNode.id);
+    assert.ok(['replacement', 'contradiction'].includes(cContra[0].kind));
+
+    // 3. Near duplicate
+    const cDup = detectConflicts(graph, {
+      category: 'workflow',
+      scope: 'global',
+      title: '包管理依赖习惯',
+      content: '项目统一使用 npm 来安装管理前端依赖',
+      entities: ['npm'],
+    });
+    assert.ok(cDup.length > 0);
+    assert.equal(cDup[0].targetId, npmNode.id);
+    assert.equal(cDup[0].kind, 'near_duplicate');
+    assert.equal(cDup[0].recommendedAction, 'merge');
+
+    // 4. Cross-project isolation: Repo B using vite should NOT conflict with Repo A using webpack
+    const cCrossProj = detectConflicts(graph, {
+      category: 'project',
+      scope: 'project',
+      workspace: 'C:/code/repo-b',
+      title: 'Repo B 构建器',
+      content: '本项目使用 vite 构建',
+      entities: ['vite'],
+    });
+    assert.equal(cCrossProj.some((c) => c.targetId === projANode.id), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Inbox review lifecycle: approve, override, merge, dismiss fingerprint, and bulk approve_safe', () => {
+  const dir = makeTempDir();
+  const fakeHome = makeTempDir();
+  try {
+    const store = new GraphStore(dir);
+    const sync = new NativeMemorySync(store, { homeDir: fakeHome });
+
+    const existing = store.upsertNode({
+      category: 'workflow',
+      scope: 'global',
+      title: '包管理器规范',
+      content: '统一使用 npm 管理依赖',
+      entities: ['npm'],
+    }).node;
+    sync.syncToDisk();
+
+    // Enqueue 1 safe item + 1 conflicting item + 1 dismissable item
+    const safePend = store.enqueuePendingNode({
+      category: 'user',
+      scope: 'global',
+      title: '技术架构师',
+      content: '我是一名全栈技术架构师，专注 AI 基础设施',
+      entities: ['架构师', 'AI'],
+    });
+    assert.equal(safePend.action, 'pending');
+    assert.equal(safePend.conflicts.length, 0);
+
+    const conflictPend = store.enqueuePendingNode({
+      category: 'correction',
+      scope: 'global',
+      title: '改用 pnpm',
+      content: '以后不要再用 npm，全部改用 pnpm 管理依赖',
+      entities: ['npm', 'pnpm'],
+    });
+    assert.equal(conflictPend.action, 'pending');
+    assert.ok(conflictPend.conflicts.length > 0);
+    assert.equal(conflictPend.conflicts[0].targetId, existing.id);
+
+    const mergePend = store.enqueuePendingNode({
+      category: 'workflow',
+      scope: 'global',
+      title: '补充依赖规范',
+      content: '统一使用 npm 管理依赖并锁定 package-lock',
+      entities: ['npm', 'package-lock'],
+    });
+    assert.equal(mergePend.action, 'pending');
+
+    const dismissPend = store.enqueuePendingNode({
+      category: 'workflow',
+      scope: 'global',
+      title: '临时测试偏好',
+      content: '以后每次调试都打印完整堆栈',
+      entities: ['调试'],
+    });
+    assert.equal(dismissPend.action, 'pending');
+
+    // 1. Dismiss writes fingerprint so captureFromTurn will NOT re-capture it
+    store.reviewPendingNode(dismissPend.node.id, { action: 'dismiss' });
+    const reCapture = captureFromTurn(store, sync, {
+      userInput: '以后每次调试都打印完整堆栈',
+    });
+    assert.equal(reCapture.pending.length, 0);
+    assert.equal(reCapture.captured.length, 0);
+
+    // 2. Bulk approve_safe only approves conflict-free items, keeping conflict items pending
+    const bulk = store.bulkReviewPending({ action: 'approve_safe' });
+    assert.equal(bulk.processed, 1);
+    assert.equal(bulk.remaining, 2);
+    assert.equal(store.getNode(safePend.node.id).status, 'active');
+    assert.equal(store.getNode(conflictPend.node.id).status, 'pending');
+
+    // 3. Merge into existing active node
+    const merged = store.reviewPendingNode(mergePend.node.id, {
+      action: 'merge',
+      targetId: existing.id,
+    });
+    assert.equal(merged.action, 'merged');
+    assert.ok(store.getNode(existing.id).content.includes('package-lock'));
+    assert.ok(store.getNode(existing.id).entities.includes('package-lock'));
+    assert.equal(store.getNode(mergePend.node.id), null);
+
+    // 4. Override supersedes old active node and creates overrides edge
+    const overridden = store.reviewPendingNode(conflictPend.node.id, {
+      action: 'override',
+      targetId: existing.id,
+    });
+    assert.equal(overridden.action, 'overridden');
+    assert.equal(store.getNode(conflictPend.node.id).status, 'active');
+    assert.equal(store.getNode(existing.id).status, 'superseded');
+    const stAfter = store.getState();
+    assert.equal(stAfter.pendingCount, 0);
+    assert.ok(
+      stAfter.edges.some(
+        (e) =>
+          e.source === conflictPend.node.id &&
+          e.target === existing.id &&
+          e.relation === 'overrides'
+      )
+    );
+
+    sync.syncToDisk();
+    const globalMd = fs.readFileSync(getGlobalManagedPath(fakeHome), 'utf8');
+    assert.ok(globalMd.includes('pnpm'));
+    assert.ok(!globalMd.includes('统一使用 npm 管理依赖'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('MCP server exposes memory_review tool and emits conflict warning on memory_upsert', async () => {
+  const dir = makeTempDir();
+  const fakeHome = makeTempDir();
+  const serverScript = path.join(rootDir, 'dist', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverScript], {
+    env: { ...process.env, PLUGIN_DATA: dir, MEMGRAPH_HOME_DIR: fakeHome },
+  });
+
+  let buffer = '';
+  const pendingReq = new Map();
+  child.stdout.on('data', (chunk) => {
+    buffer += chunk.toString();
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const msg = JSON.parse(line);
+        if (msg.id && pendingReq.has(msg.id)) {
+          pendingReq.get(msg.id)(msg);
+          pendingReq.delete(msg.id);
+        }
+      } catch {
+        // Ignore non-JSON lines
+      }
+    }
+  });
+
+  let reqId = 1;
+  const rpc = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = reqId++;
+      const timer = setTimeout(() => reject(new Error(`RPC timeout: ${method}`)), 5000);
+      pendingReq.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  try {
+    await rpc('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'test-client', version: '1.1.0' },
+    });
+
+    const toolsRes = await rpc('tools/list');
+    const toolNames = (toolsRes.result?.tools || []).map((t) => t.name);
+    assert.ok(toolNames.includes('memory_review'));
+    assert.ok(toolNames.includes('app_review_pending'));
+    assert.ok(toolNames.includes('app_override_existing'));
+
+    // Write initial rule
+    await rpc('tools/call', {
+      name: 'memory_upsert',
+      arguments: {
+        category: 'workflow',
+        scope: 'global',
+        title: '测试框架规范',
+        content: '单元测试统一使用 Jest',
+        entities: ['Jest', '单元测试'],
+      },
+    });
+
+    // Write conflicting rule without supersedesId -> should return conflict hint
+    const conflictWrite = await rpc('tools/call', {
+      name: 'memory_upsert',
+      arguments: {
+        category: 'correction',
+        scope: 'global',
+        title: '改用 Vitest',
+        content: '以后不要用 Jest，改用 Vitest 跑单元测试',
+        entities: ['Jest', 'Vitest'],
+      },
+    });
+    assert.ok(conflictWrite.result?.content?.[0]?.text.includes('冲突提示'));
+    assert.ok((conflictWrite.result?.structuredContent?.conflicts || []).length > 0);
+
+    // Seed a pending node and approve via memory_review
+    const store = new GraphStore(dir);
+    const p = store.enqueuePendingNode({
+      category: 'user',
+      scope: 'global',
+      title: '前端专家',
+      content: '我是资深前端架构师',
+      entities: ['前端'],
+    });
+    const listRes = await rpc('tools/call', {
+      name: 'memory_review',
+      arguments: { action: 'list' },
+    });
+    assert.equal(listRes.result?.structuredContent?.pendingCount, 1);
+
+    const approveRes = await rpc('tools/call', {
+      name: 'memory_review',
+      arguments: { action: 'approve', id: p.node.id },
+    });
+    assert.equal(approveRes.result?.structuredContent?.action, 'approved');
+    assert.equal(store.getState().pendingCount, 0);
+  } finally {
+    child.kill();
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('Async distiller extracts implicit personal and workflow preferences into Pending Inbox with dedup', async () => {
+  const dir = makeTempDir();
+  const transcriptDir = makeTempDir();
+  try {
+    const transcriptPath = path.join(transcriptDir, 'transcript.jsonl');
+    const lines = [
+      JSON.stringify({
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        step_index: 1,
+        content: '<USER_REQUEST>先和我说明一下这次分析会用到哪些分析法，并 ELI5 跟我解释原理</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 2,
+        content: '好的，我会先用通俗方式介绍分析方法论。',
+      }),
+      JSON.stringify({
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        step_index: 3,
+        content: '<USER_REQUEST>叫我 Kevin，可以加上 MBTI 和领导力短板；输出一份客观中立，一份不留情面的犀利点评</USER_REQUEST>',
+      }),
+      // Simulate 10 multi-step tool-loop PLANNER_RESPONSE lines that must NOT evict USER_INPUT
+      ...Array.from({ length: 10 }, (_, idx) =>
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          step_index: 4 + idx,
+          content: `中间分析步骤 ${idx + 1}`,
+        })
+      ),
+    ];
+    fs.writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
+
+    const store = new GraphStore(dir);
+    const inboxStore = new InboxStore(dir);
+    const res1 = await distillConversationToInbox(store, inboxStore, {
+      transcriptPath,
+      conversationId: 'conv-distill-1',
+    });
+
+    assert.ok(Array.isArray(res1.added) && res1.added.length >= 2, `Expected >=2 distilled pending items, got ${res1.added?.length}`);
+    const st = store.getState();
+    assert.equal(st.totalActive, 0);
+    assert.ok(st.pendingCount >= 2);
+    const joined = st.pendingNodes.map((n) => `${n.title} ${n.content}`).join('\n');
+    assert.match(joined, /Kevin/i);
+    assert.match(joined, /ELI5|客观中立|不留情面/i);
+
+    // Repeat run on unchanged transcript must deduplicate (0 new items)
+    const res2 = await distillConversationToInbox(store, inboxStore, {
+      transcriptPath,
+      conversationId: 'conv-distill-1',
+    });
+    assert.equal(res2.added.length, 0);
+    assert.equal(res2.skipped, 'already_distilled');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(transcriptDir, { recursive: true, force: true });
+  }
+});
+
+test('Windows run-hook.cmd executes hook with stripped PATH using node-path.txt and writes hook-status.json', { skip: process.platform !== 'win32' }, async () => {
+  const pluginDir = makeTempDir();
+  const dataDir = makeTempDir();
+  const fakeHome = makeTempDir();
+  const artifactDir = makeTempDir();
+
+  try {
+    fs.mkdirSync(path.join(pluginDir, 'scripts'), { recursive: true });
+    fs.mkdirSync(path.join(pluginDir, 'dist'), { recursive: true });
+    fs.copyFileSync(
+      path.join(rootDir, 'scripts', 'run-hook.cmd'),
+      path.join(pluginDir, 'scripts', 'run-hook.cmd')
+    );
+    fs.copyFileSync(path.join(rootDir, 'dist', 'hook.mjs'), path.join(pluginDir, 'dist', 'hook.mjs'));
+    fs.writeFileSync(path.join(pluginDir, 'scripts', 'node-path.txt'), `${process.execPath}\r\n`, 'utf8');
+
+    // Seed one memory so PreInvocation injects and records telemetry
+    const store = new GraphStore(dataDir);
+    store.upsertNode({
+      category: 'workflow',
+      scope: 'global',
+      title: '简洁中文输出',
+      content: '回答一律简洁并用简体中文输出',
+      entities: ['中文', '输出'],
+      importance: 5,
+    });
+
+    const cmdPath = path.join(pluginDir, 'scripts', 'run-hook.cmd');
+    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+    const result = await new Promise((resolve, reject) => {
+      const child = spawn('cmd.exe', ['/d', '/c', `"${cmdPath}" PreInvocation`], {
+        windowsVerbatimArguments: true,
+        env: {
+          SystemRoot: sysRoot,
+          ComSpec: path.join(sysRoot, 'System32', 'cmd.exe'),
+          PATH: `${path.join(sysRoot, 'System32')};${sysRoot}`,
+          USERPROFILE: fakeHome,
+          TEMP: os.tmpdir(),
+          TMP: os.tmpdir(),
+          PLUGIN_DATA: dataDir,
+          MEMGRAPH_HOME_DIR: fakeHome,
+        },
+      });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d) => (out += d.toString()));
+      child.stderr.on('data', (d) => (err += d.toString()));
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, out, err }));
+      child.stdin.end(
+        JSON.stringify({
+          conversationId: 'c-win-hook-1',
+          invocationNum: 0,
+          lastUserInput: '请用中文输出一份总结',
+          artifactDirectoryPath: artifactDir,
+        })
+      );
+    });
+
+    assert.equal(result.code, 0, `run-hook.cmd exited with ${result.code}: ${result.err}`);
+    const parsed = JSON.parse(result.out || '{}');
+    assert.ok(Array.isArray(parsed.injectSteps) && parsed.injectSteps.length === 1);
+
+    const inboxStore = new InboxStore(dataDir);
+    const status = inboxStore.loadHookStatus();
+    assert.ok(status.lastPreInvocationAt);
+    assert.ok(status.totalInjections >= 1);
+  } finally {
+    fs.rmSync(pluginDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(fakeHome, { recursive: true, force: true });
     fs.rmSync(artifactDir, { recursive: true, force: true });
   }

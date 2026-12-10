@@ -11,7 +11,7 @@ for arg in "$@"; do
   fi
 done
 
-if [[ "$REBUILD" == "1" ]] || [[ ! -f "$REPO_ROOT/dist/mcp-server.mjs" ]] || [[ ! -f "$REPO_ROOT/dist/hook.mjs" ]] || [[ ! -f "$REPO_ROOT/dist/app.html" ]]; then
+if [[ "$REBUILD" == "1" ]] || [[ ! -f "$REPO_ROOT/dist/mcp-server.mjs" ]] || [[ ! -f "$REPO_ROOT/dist/hook.mjs" ]] || [[ ! -f "$REPO_ROOT/dist/distill-worker.mjs" ]] || [[ ! -f "$REPO_ROOT/dist/app.html" ]]; then
   if ! command -v node >/dev/null 2>&1; then
     echo "[memgraph] Error: Node.js (>= 20) is required to build from source." >&2
     exit 1
@@ -35,6 +35,7 @@ FILES=(
   "LICENSE"
   "dist/mcp-server.mjs"
   "dist/hook.mjs"
+  "dist/distill-worker.mjs"
   "dist/app.html"
   "rules/AGENTS.md"
   "skills/memory-consolidate/SKILL.md"

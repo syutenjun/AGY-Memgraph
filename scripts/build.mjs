@@ -23,7 +23,7 @@ await esbuild.build({
   logLevel: 'info',
 });
 
-// 2. Bundle lifecycle hook script into a fast single ESM file
+// 2. Bundle lifecycle hook script & async distill worker into fast single ESM files
 await esbuild.build({
   entryPoints: [path.join(rootDir, 'src', 'hook.mjs')],
   bundle: true,
@@ -31,6 +31,16 @@ await esbuild.build({
   target: 'node20',
   format: 'esm',
   outfile: path.join(distDir, 'hook.mjs'),
+  logLevel: 'info',
+});
+
+await esbuild.build({
+  entryPoints: [path.join(rootDir, 'src', 'distill-worker.mjs')],
+  bundle: true,
+  platform: 'node',
+  target: 'node20',
+  format: 'esm',
+  outfile: path.join(distDir, 'distill-worker.mjs'),
   logLevel: 'info',
 });
 

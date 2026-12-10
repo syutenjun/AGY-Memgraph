@@ -4,6 +4,7 @@ import path from 'node:path';
 import { parseMemoryLocally } from './external-ai.mjs';
 import { normalizeWorkspace } from './schema.mjs';
 import { jaccardSimilarity } from './tokenizer.mjs';
+import { normalizeFingerprint } from './conflict-detector.mjs';
 
 const SECRET_RE =
   /(sk-[a-z0-9]{16,}|ghp_[a-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|api[_-]?key\s*[:=]|password\s*[:=]|secret\s*[:=]|bearer\s+[a-z0-9._-]{16,}|-----BEGIN\s+[A-Z ]*PRIVATE KEY-----)/i;
@@ -122,29 +123,60 @@ export function extractHighSignalMemories(rawText, { workspace = '', maxItems = 
 }
 
 /**
- * Captures high-signal memories from a finished turn into GraphStore (with dedup) & syncs to disk.
+ * Captures high-signal memories from a finished turn into GraphStore (with dedup & inbox routing).
  */
-export function captureFromTurn(store, nativeSync, { userInput = '', workspace = '', source = 'auto_hook' } = {}) {
+export function captureFromTurn(
+  store,
+  nativeSync,
+  { userInput = '', workspace = '', source = 'auto_hook', routeToInbox = null } = {}
+) {
   const candidates = extractHighSignalMemories(userInput, { workspace, maxItems: 2 });
-  if (candidates.length === 0) return { captured: [] };
+  if (candidates.length === 0) return { captured: [], pending: [], routedToInbox: false };
+
+  const config = store.loadConfig();
+  const useInbox =
+    typeof routeToInbox === 'boolean'
+      ? routeToInbox
+      : Boolean(config.inbox?.enabled && config.inbox?.routeAutoCapture);
 
   const graph = store.loadGraph();
+  const dismissedSet = new Set(Array.isArray(graph.dismissedHashes) ? graph.dismissedHashes : []);
   const existingTexts = graph.nodes
-    .filter((n) => n.status === 'active')
+    .filter((n) => n.status === 'active' || n.status === 'pending')
     .map((n) => `${n.title} ${n.content}`);
 
   const captured = [];
+  const pending = [];
+
   for (const item of candidates) {
+    const fp = normalizeFingerprint(item.content);
+    if (fp && dismissedSet.has(fp)) continue;
+
     const candidateStr = `${item.title} ${item.content}`;
     const isDup = existingTexts.some((t) => jaccardSimilarity(t, candidateStr) >= 0.65);
     if (isDup) continue;
 
-    const res = store.upsertNode({
-      ...item,
-      source,
-    });
-    existingTexts.push(candidateStr);
-    captured.push(res.node);
+    if (useInbox) {
+      const res = store.enqueuePendingNode(
+        {
+          ...item,
+          source,
+          rawSnippet: item.content,
+        },
+        { maxPending: config.inbox?.maxPending || 30 }
+      );
+      if (res.action === 'pending' && res.node) {
+        existingTexts.push(candidateStr);
+        pending.push(res.node);
+      }
+    } else {
+      const res = store.upsertNode({
+        ...item,
+        source,
+      });
+      existingTexts.push(candidateStr);
+      captured.push(res.node);
+    }
   }
 
   if (captured.length > 0 && nativeSync) {
@@ -152,7 +184,7 @@ export function captureFromTurn(store, nativeSync, { userInput = '', workspace =
     nativeSync.syncToDisk({ extraWorkspaces: extraWs });
   }
 
-  return { captured };
+  return { captured, pending, routedToInbox: useInbox };
 }
 
 /**
@@ -162,12 +194,30 @@ export function captureFromTurn(store, nativeSync, { userInput = '', workspace =
 export function bootstrapFromHistory(
   store,
   nativeSync,
-  { homeDir = process.env.MEMGRAPH_HOME_DIR || os.homedir(), maxConversations = 80, maxNewNodes = 20 } = {}
+  {
+    homeDir = process.env.MEMGRAPH_HOME_DIR || os.homedir(),
+    maxConversations = 80,
+    maxNewNodes = 20,
+    routeToInbox = null,
+  } = {}
 ) {
   const brainDir = path.join(homeDir, '.gemini', 'antigravity', 'brain');
   if (!fs.existsSync(brainDir)) {
-    return { scannedConversations: 0, scannedMessages: 0, created: [], skippedDuplicates: 0 };
+    return {
+      scannedConversations: 0,
+      scannedMessages: 0,
+      created: [],
+      pending: [],
+      routedToInbox: false,
+      skippedDuplicates: 0,
+    };
   }
+
+  const config = store.loadConfig();
+  const useInbox =
+    typeof routeToInbox === 'boolean'
+      ? routeToInbox
+      : Boolean(config.inbox?.enabled && config.inbox?.routeBootstrap);
 
   const projects = nativeSync ? nativeSync.getProjects() : [];
   const projectMatchers = projects
@@ -194,16 +244,20 @@ export function bootstrapFromHistory(
   const targets = convFiles.slice(0, maxConversations);
 
   const existingGraph = store.loadGraph();
+  const dismissedSet = new Set(
+    Array.isArray(existingGraph.dismissedHashes) ? existingGraph.dismissedHashes : []
+  );
   const seenTexts = existingGraph.nodes
-    .filter((n) => n.status === 'active')
+    .filter((n) => n.status === 'active' || n.status === 'pending')
     .map((n) => `${n.title} ${n.content}`);
 
   let scannedMessages = 0;
   let skippedDuplicates = 0;
   const created = [];
+  const pending = [];
 
   for (const conv of targets) {
-    if (created.length >= maxNewNodes) break;
+    if (created.length + pending.length >= maxNewNodes) break;
     let raw;
     try {
       raw = fs.readFileSync(conv.tPath, 'utf8');
@@ -223,7 +277,7 @@ export function bootstrapFromHistory(
 
     const lines = raw.split(/\r?\n/).filter(Boolean);
     for (const line of lines) {
-      if (created.length >= maxNewNodes) break;
+      if (created.length + pending.length >= maxNewNodes) break;
       let step;
       try {
         step = JSON.parse(line);
@@ -239,18 +293,41 @@ export function bootstrapFromHistory(
       });
 
       for (const item of candidates) {
-        if (created.length >= maxNewNodes) break;
+        if (created.length + pending.length >= maxNewNodes) break;
+        const fp = normalizeFingerprint(item.content);
+        if (fp && dismissedSet.has(fp)) {
+          skippedDuplicates++;
+          continue;
+        }
         const candStr = `${item.title} ${item.content}`;
         if (seenTexts.some((t) => jaccardSimilarity(t, candStr) >= 0.62)) {
           skippedDuplicates++;
           continue;
         }
-        const res = store.upsertNode({
-          ...item,
-          source: 'history_bootstrap',
-        });
-        seenTexts.push(candStr);
-        created.push(res.node);
+
+        if (useInbox) {
+          const res = store.enqueuePendingNode(
+            {
+              ...item,
+              source: 'history_bootstrap',
+              rawSnippet: item.content,
+            },
+            { maxPending: config.inbox?.maxPending || 30 }
+          );
+          if (res.action === 'pending' && res.node) {
+            seenTexts.push(candStr);
+            pending.push(res.node);
+          } else {
+            skippedDuplicates++;
+          }
+        } else {
+          const res = store.upsertNode({
+            ...item,
+            source: 'history_bootstrap',
+          });
+          seenTexts.push(candStr);
+          created.push(res.node);
+        }
       }
     }
   }
@@ -264,7 +341,9 @@ export function bootstrapFromHistory(
   return {
     scannedConversations: targets.length,
     scannedMessages,
-    created,
+    created: useInbox ? pending : created,
+    pending,
+    routedToInbox: useInbox,
     skippedDuplicates,
   };
 }

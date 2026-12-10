@@ -7,23 +7,19 @@
 ## 1. 遵循召回记忆与作用域边界
 - 会话启动与每轮对话开始时，原生规则文件与 Hook 会共同提供高相关记忆（`<memgraph_recalled_memories>`）。
 - 优先严格遵守「纠正 (`correction`)」红线与当前工作区匹配的「项目 Memory」。
-- 若用户提及过往项目、习惯、偏好或问“你还记得……”，主动调用 `memgraph_memgraph` 的 `memory_search`（可按 `scope: "global" | "project"` 精准检索）。
+- 若用户提及过往项目、习惯、偏好或问“你还记得……”，直接调用 `memory_search`（可按 `scope: "global" | "project"` 精准检索）。
 
-## 2. 写入时正确区分「全局 Memory」与「项目 Memory」(`memory_upsert`)
-当出现高价值长期信息时，主动调用 `memory_upsert` 并明确 `scope`（同时提取关键 `entities` 以便自动构图）：
-- **写入全局 Memory (`scope: "global"`)**：
-  - `user`：职业角色、技术专长、语言偏好、称呼、长期目标
-  - `workflow`：跨项目通用的工具偏好、代码风格、回复格式与工作流习惯
-  - `correction`：跨项目通用的行为红线（`importance: 5`）
-- **写入项目 Memory (`scope: "project"`, 必填 `workspace` 为当前项目根路径)**：
-  - `project`：当前仓库的架构决策、构建命令、目录约定、技术栈限制
-  - `correction` / `workflow`：仅适用于当前项目的踩坑规避与开发规范
-- 若新纠正推翻了旧记忆，先用 `memory_search` 找到旧节点 ID 并传 `supersedesId` 建立 `overrides` 覆盖链。
+## 2. 主动沉淀长期记忆的明确触发条件（无需用户点名“记住”）
+`memory_upsert` 已常驻就绪。只要本轮对话出现以下**任意一类**高价值长期信息，请在给出最终回复前**主动调用 `memory_upsert`**（明确 `scope` 并提取 `entities`）：
+1. **用户身份与个人剖析 (`scope: "global", category: "user"`)**：用户透露英文名/称呼、职业角色、专业特长、长期目标，或你刚为用户完成了深度个人画像/风格/领导力剖析。
+2. **稳定协作与输出偏好 (`scope: "global", category: "workflow"`)**：用户表达了对解释方式（如先讲方法再执行、ELI5、双视角输出）、写作/代码风格、汇报结构或工具链的偏好。
+3. **项目架构与业务沉淀 (`scope: "project", workspace: "<项目绝对路径>", category: "project"`)**：完成新项目方案定稿、核心指标口径对齐、架构决策或跨轮复盘方法论总结。
+4. **明确纠正与行为红线 (`category: "correction", importance: 5`)**：用户指出你的错误或设定禁区。若新纠正推翻了旧记忆，先用 `memory_search` 找到旧节点 ID 并传 `supersedesId` 建立 `overrides` 覆盖链。
 
-## 3. 写入克制原则
-- **禁止写入**：密码、API Key、Token、私钥、敏感证件号等机密信息。
-- **不要写入**：一次性临时任务指令、偶发报错日志或寒暄内容。
-- 如用户手动编辑了 `GEMINI.md` / `AGENTS.md` 或要求立刻刷新同步，可调用 `memory_sync`。
+## 3. 写入克制原则与待审收件箱（Inbox）
+- **禁止写入**：密码、API Key、Token、私钥、手机号、敏感证件号等机密信息。
+- **不要写入**：一次性偶发报错、寒暄或无复用价值的临时问答。
+- 后台 `Stop` Hook 会异步蒸馏候选记忆至待审收件箱（Inbox）；用户需要查看或批量审批时，可调用 `memory_review` 或打开图谱。
 
 ## 4. 打开可视化图谱
-- 当用户说“打开个人记忆 / 查看全局记忆 / 查看项目记忆图谱”时，调用 `open_memory_graph`（可传 `scope: "global"` 或 `scope: "project"` + `workspace`）。
+- 当用户说“打开个人记忆 / 查看全局记忆 / 查看待审收件箱”时，调用 `open_memory_graph`。
